@@ -39,7 +39,7 @@ void Register(){
  debugView=Var("hdFSRDebugView","HD: 0 normal / 1 final motion vectors / 2 same x16 / 3 object markers only / 4 R1 reactive / 5 R1 composition (diagnostic, not archived)","0",0);
  up=Var("hdFSR","HD: FSR temporal upscaling request, 0 off / 1 on","0");
  fg=Var("hdFSRFrameGeneration","HD: FSR frame generation request, independent of upscaling","0");
- quality=Var("hdFSRQuality","HD: FSR 0 Native AA / 1 Quality / 2 Balanced / 3 Performance","1");
+ quality=Var("hdFSRQuality","HD: FSR and DLSS mode: 0 Native AA (FSR) / DLAA (DLSS), 1 Quality, 2 Balanced, 3 Performance, 4 Ultra Performance (Claude DLSSC1)","1");
  sharp=Var("hdFSRSharpness","HD: FSR sharpening strength 0..1","0.2");
  info=Var("hdFSRInfo","HD: applied FSR upscaling status (not archived)","non branche",0);
  fgInfo=Var("hdFSRFrameGenerationInfo","HD: applied FSR generation status (not archived)","non branche",0);
@@ -51,7 +51,7 @@ void Register(){
 Options Read(){
  Options o;if(!up)return o;
  o.upscale=up->m_intValue!=0;o.generate=fg&&fg->m_intValue!=0;
- o.quality=uint32_t(std::clamp(quality?quality->m_intValue:1,0,3));
+ o.quality=uint32_t(std::clamp(quality?quality->m_intValue:1,0,4)); // Claude DLSSC1: 4 = Ultra Performance
  const float s=sharp?sharp->m_floatValue:.2f;o.sharpness=std::isfinite(s)?std::clamp(s,0.f,1.f):.2f;
 #ifdef WOWDECOMP_DLSS
  // Claude 2026-11-02: hdDLSS 1 is an upscaling request of its own (the same world target, depth, motion and jitter),

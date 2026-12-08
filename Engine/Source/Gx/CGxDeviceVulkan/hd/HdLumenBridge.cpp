@@ -5,6 +5,8 @@
 #include "HdVulkanFog.h"
 #include "lumen/LvClient.h"
 #include "lumen/LvNativeData.h"
+#include "lumen/source/fog_model.h" // Claude LAMPE2: SceneLight
+#include "lumen/source/lamp_selection.h" // Claude LAMPE2: FixedLightShadowShare
 #include "Engine/Source/Gx/GxSeam.h"
 #include "WoW/Source/WorldClient/DayNight.h"
 #include "WoW/Source/WorldClient/DayNight__DNInfo.h"
@@ -29,6 +31,7 @@
 #include "WoW/Source/DB/Rec/SpellRec.h"
 #include "WoW/Source/DB/Rec/LightRec.h" // Claude L17: light ids for the fog journal
 #include "WoW/Source/DB/Rec/MapRec.h" // Claude 2026-11-13 lot LV5-SH1: instance maps
+#include "WoW/Source/DB/Rec/LiquidTypeRec.h" // Claude BANC1: lake or sea
 #include "Engine/Source/ConsoleBase/Types.h"
 #include <algorithm>
 #include <array>
@@ -139,6 +142,10 @@ bool ScanLight(void* user,const HD::CachedLight& light) {
     return true;
 }
 bool LumenLightsGround(const float* p); // Claude LV39: below
+// Claude LAMPE2 2026-11-29: For Ever mode (hdRendu 1) = ONE light per lamp. The For Ever (native) light of a lamp Lumen knows
+// leaves every surface to Lumen's lamp (HdLights skips it: ground, models, buildings), and Lumen's lamp takes the For Ever
+// colour (VisitLight) and keeps its own strength, reach and shadow cubes. Native lights Lumen does not know (NPC torches) stay.
+bool SingleLamp() {static CVar* v=nullptr;if(!v) v=CVar::LookupRegistered("hdRendu");return v&&v->m_floatValue==1.0f;}
 CVar* Register(const char* name,const char* help,const char* value,bool save) {
     if(auto* v=CVar::LookupRegistered(name)) return v;
     return CVar::Register(name,help,save?1:0,value,nullptr,CATEGORY_GRAPHICS,false,nullptr,false);
@@ -163,16 +170,18 @@ void RegisterOnce() {
     spellGround=Register("hdLvSpellGround","Lumen R2: 1 = spell lights and the lantern light the ground and every surface, whatever hdLvLampClasses (default 0)","0",true);
     lampScan=Register("hdLvLampScan","Lumen R2 lamps: 1 = write the lit native lamps missing from the R2 catalogue to Logs\\lumen-lampes-manquantes.txt (default 0)","0",false);
     {static bool hdDef1Once=false;if(!hdDef1Once){hdDef1Once=true;if(lampScan&&lampScan->m_intValue!=0)lampScan->InternalSet("0",true,false,false,false);}} // Claude DEF1: diagnostic journal off at every start (a test never leaves it on)
-    lampForever=Register("hdLvLampForever","Lumen R2 lamps: 1 = recognised lamps take the For Ever colour and leave ground and models to For Ever (default), 0 = R2 keeps its own colours and lights every class of hdLvLampClasses","1",true);
-    lightsLumen=Register("hdLightsLumen","HD + Lumen (Claude LV39): 1 = hdLights 1 leaves out of the ground the lamps Lumen lights itself with their shadows (catalogue lamps), keeps every other native light (NPC torches, fires) per pixel; 0 = hdLights lights every lamp, the For Ever light doubled with Lumen's (default, Max's choice 16 nov)","0",true);
+    lampForever=Register("hdLvLampForever","Lumen R2 lamps: 1 = recognised lamps take the Azeroth Remastered colour and leave ground and models to Azeroth Remastered (default), 0 = R2 keeps its own colours and lights every class of hdLvLampClasses","1",true);
+    lightsLumen=Register("hdLightsLumen","HD + Lumen (Claude LV39): 1 = hdLights 1 leaves out of the ground the lamps Lumen lights itself with their shadows (catalogue lamps), keeps every other native light (NPC torches, fires) per pixel; 0 = hdLights lights every lamp, the Azeroth Remastered light doubled with Lumen's (default, Max's choice 16 nov)","0",true);
     HD::SetLumenLampTest(LumenLightsGround);
     Status(lampInfo,"off");
 }
 uint32_t AllowedClasses();
 // Claude LV39: see lightsLumen. Called by HdLights while it gathers the frame's native lights.
 bool LumenLightsGround(const float* p) {
-    if(!lightsLumen||lightsLumen->m_intValue!=1||lumenMap<0||!p) return false;
-    if(lampForever&&lampForever->m_intValue!=0) return false; // For Ever mode: recognised lamps leave the ground to the natives
+    const bool single=SingleLamp(); // Claude LAMPE2: always, whatever hdLightsLumen and hdLvLampForever
+    if(!single&&(!lightsLumen||lightsLumen->m_intValue!=1)) return false;
+    if(lumenMap<0||!p) return false;
+    if(!single&&lampForever&&lampForever->m_intValue!=0) return false; // For Ever mode: recognised lamps leave the ground to the natives
     static CVar* lamps=nullptr;if(!lamps) lamps=CVar::LookupRegistered("hdLvLamps");
     if(!lamps||lamps->m_intValue==0||!(AllowedClasses()&kTerrain)) return false;
     const auto* cat=HD::Lumen::Client::Catalogue();
@@ -190,6 +199,7 @@ uint32_t AllowedClasses() {
 struct LampAudit {
     const HD::Lumen::Source::LampCatalog* catalogue=nullptr;HD::Lumen::NativeFrame* out=nullptr;int map=-1;uint32_t applied=0;
     uint32_t natives=0,dark=0,recognised=0,unknown=0,overflow=0;
+    bool single=false; // Claude LAMPE2: Lumen lights every surface for the recognised lamp
 };
 bool VisitLight(void* user,const HD::CachedLight& light) {
     auto& a=*static_cast<LampAudit*>(user);
@@ -198,10 +208,20 @@ bool VisitLight(void* user,const HD::CachedLight& light) {
     const float top=std::max({c[0],c[1],c[2]});
     if(!(top>1e-4f)||!std::isfinite(top)) {++a.dark;return true;} // switched off (day lamp, fade): no colour to give
     uint32_t id=0;
-    if(!HD::Lumen::MatchCatalogueEmitter(*a.catalogue,a.map,light.position,id)) {++a.unknown;return true;}
+    // Claude LAMPE2: in the single lamp mode, the nearest catalogue lamp within 1 yd (as LumenLightsGround leaves it to Lumen):
+    // a swinging lantern's light moves a few centimetres and the exact .05 yd match missed it most frames (2 of 16 at Goldshire)
+    bool matched=false;
+    if(a.single) {
+        if(const auto* m=a.catalogue->Map(a.map)) {
+            const float* q=light.position;float best=1.f;
+            HD::Lumen::Source::ForEachLampNear(*m,q[0],q[1],1.f,[&](uint32_t i,const HD::Lumen::Source::lampfile::Lamp& l){
+                float d=0;for(int k=0;k<3;++k){float t=q[k]-l.position[k];d+=t*t;}if(d<=best){best=d;id=i;matched=true;}});
+        }
+    } else matched=HD::Lumen::MatchCatalogueEmitter(*a.catalogue,a.map,light.position,id);
+    if(!matched) {++a.unknown;return true;}
     if(a.out->policyCount>=a.out->policies.size()) {++a.overflow;return true;}
     auto& p=a.out->policies[a.out->policyCount++];
-    p.catalogueIdentity=id;p.alreadyAppliedClasses=a.applied|kTerrain|kModel;p.nativeColour=true;
+    p.catalogueIdentity=id;p.alreadyAppliedClasses=a.single?a.applied:a.applied|kTerrain|kModel;p.nativeColour=true;
     for(int k=0;k<3;++k) p.rgb[k]=std::clamp(c[k]/top,0.f,1.f);
     ++a.recognised;
     return true;
@@ -221,26 +241,33 @@ bool RefreshPolicy(void*,uint64_t,HD::Lumen::NativeFrame& n) {
     n.effectsAllClasses=spellGround&&spellGround->m_intValue!=0;
     n.spellGain=spellGain?spellGain->m_floatValue:1.0f;n.spellPure=spellPure&&spellPure->m_intValue!=0;
     HD::CachedLightsInfo info{};
-    const bool forever=!lampForever||lampForever->m_intValue!=0;
+    const bool single=SingleLamp();a.single=single; // Claude LAMPE2
+    const bool forever=single||!lampForever||lampForever->m_intValue!=0;
+    n.restoreCatalogueColours=!forever; // Claude LAMPE2: back to the catalogue colours (after For Ever mode)
     if(lampScan&&lampScan->m_intValue!=0&&a.catalogue&&World::s_m2Scene) {
         ScanState scan;scan.catalogue=a.catalogue;scan.map=a.map;HD::CachedLightsInfo scanInfo{};
         HD::ReadCachedLights(World::s_m2Scene,World::s_m2Scene->m_frameStamp,ScanLight,&scan,scanInfo);
     }
     bool cache=forever&&a.catalogue&&World::s_m2Scene&&HD::ReadCachedLights(World::s_m2Scene,World::s_m2Scene->m_frameStamp,VisitLight,&a,info);
-    if(a.overflow) n.defaultAppliedClasses|=kTerrain|kModel; // a recognised lamp left out must not light twice
+    if(a.overflow&&!single) n.defaultAppliedClasses|=kTerrain|kModel; // a recognised lamp left out must not light twice (LAMPE2: the native one is left out instead)
     bool kept=false;
     if(forever&&cache) {lastAudit.policies=n.policies;lastAudit.count=n.policyCount;lastAudit.applied=n.defaultAppliedClasses;lastAudit.age=0;}
     else if(forever&&!cache) {
         const bool nativeOn=HD::LightsMode()==1; // AR1
         if(nativeOn&&lastAudit.age<kKeepAuditFrames) {
             ++lastAudit.age;n.policies=lastAudit.policies;n.policyCount=lastAudit.count;n.defaultAppliedClasses=lastAudit.applied;kept=true;
-        } else if(nativeOn) n.defaultAppliedClasses|=kTerrain|kModel; // For Ever lights them: never twice, never flashing
+        } else if(nativeOn&&!single) n.defaultAppliedClasses|=kTerrain|kModel; // For Ever lights them: never twice, never flashing (LAMPE2: HdLights leaves them to Lumen)
     }
-    char text[200];
-    if(!forever) std::snprintf(text,sizeof text,"classes %u, couleurs Lumenveil (hdLvLampForever 0 : pas de couleur For Ever, rien de reserve a For Ever)",AllowedClasses());
+    char text[320];
+    if(!forever) std::snprintf(text,sizeof text,"classes %u, couleurs Lumenveil (hdLvLampForever 0 : pas de couleur Azeroth Remastered, rien de reserve a Azeroth Remastered)",AllowedClasses());
     else if(kept) std::snprintf(text,sizeof text,"classes %u, audit precedent garde (%d images), reconnues %u",AllowedClasses(),lastAudit.age,lastAudit.count);
     else if(cache) std::snprintf(text,sizeof text,"classes %u, natives %u (eteintes %u), reconnues %u, sans lampe catalogue %u%s",AllowedClasses(),a.natives,a.dark,a.recognised,a.unknown,a.overflow?", liste pleine":"");
-    else std::snprintf(text,sizeof text,"classes %u, couleurs For Ever indisponibles (hdLights %d : cache des lampes natives non lu cette image)",AllowedClasses(),info.nativeMode);
+    else std::snprintf(text,sizeof text,"classes %u, couleurs Azeroth Remastered indisponibles (hdLights %d : cache des lampes natives non lu cette image)",AllowedClasses(),info.nativeMode);
+    if(single) { // Claude LAMPE2: the light of the moment and the lamp shadow share it gives (hdLvCfg_LampShadowDayLight / NightLight)
+        float light[3];HD::Lumen::Source::SceneLight(n.environment,light);
+        const size_t used=std::strlen(text);
+        std::snprintf(text+used,sizeof text-used,", lampe unique, lumiere %.3f, ombre %.2f",light[0],HD::Lumen::Source::FixedLightShadowShare(n.numericBase,n.environment));
+    }
     Status(lampInfo,text);
     return true; // the class mask itself is the audit above; recolouring is extra when the cache is readable
 }
@@ -277,6 +304,21 @@ bool ProbeHeight(void*,float x,float y,float top,float bottom,float& height) {
     height=best;
     return true;
 }
+}
+// Claude BANC1 (2026-11-30, demande de Max): where the water is, for the Lumenveil fog banks over lakes and the sea (For
+// Ever exact only). Same cell lookup as CMap::QueryLiquidTerrain (read only, the terrain's own liquid, no building water):
+// LiquidType.Type (m_soundBank) 0 = water (lake, river), 1 = ocean; magma and slime make no fog bank.
+static bool ProbeLiquid(void*,int,float x,float y,HD::Lumen::Source::LiquidAt& out) {
+    if(CMap::bDungeon||!std::isfinite(x)||!std::isfinite(y)) return false;
+    const float chunkY=-(y-17066.666f)*.24f,chunkX=.24f*-(x-17066.666f);
+    if(!(chunkX>=.5f&&chunkY>=.5f&&chunkX<8191.5f&&chunkY<8191.5f)) return false;
+    C3Vector pos(x,y,-20000.f);int32_t type=0;float surface=0.f;
+    if(!CMap::QueryLiquidTerrain(&pos,&type,&surface,0)||!std::isfinite(surface)) return false;
+    const LiquidTypeRec* rec=type?g_liquidTypeDB.GetRecord(type):nullptr;
+    const int kind=rec?rec->m_soundBank:0;
+    if(kind!=0&&kind!=1) return false;
+    out.surface=surface;out.lake=kind==0?1.f:0.f;out.sea=kind==1?1.f:0.f;
+    return true;
 }
 // Claude L13: the game's own spell projectiles become Lumenveil effect lights, coloured by spell school.
 // Read only: walks CMissile::s_inFlightMissileList, never changes a missile.
@@ -419,6 +461,8 @@ float DayFogDistanceAt(float time) {
     if(!lights.m_count||!lights.m_data[0]) return 0.0f;
     auto one=[&](const LightRec* l){const LightParamsRec* p=DayNight::GetLightParams(l,0);return p?DayNight::CalcIndividualColorFromDBRec(time,p,0):0.0f;};
     float end=one(lights.m_data[0]);
+    {const LightRec* zones[5];float zw[5]; // ZONESH (lot H): For Ever's zone lights, before the circles
+     for(int32_t i=0,n=HD::ForeverZonesHere(zones,zw);i<n;++i) end+=(one(zones[i])-end)*zw[i];}
     struct Near {const LightRec* light;float distSq;float weight;};
     Near nearLights[32];int count=0;
     for(uint32_t i=1;i<lights.m_count&&count<32;++i) {
@@ -506,7 +550,7 @@ void Frame() {
         const char* zone=CGGameUI::m_realZoneText?CGGameUI::m_realZoneText:"";
         const char* sub=CGGameUI::m_subZoneText?CGGameUI::m_subZoneText:"";
         const int size=int(sizeof frame.journalPlace);
-        int at=std::snprintf(frame.journalPlace,size,"zone \"%.40s\" sous-zone \"%.40s\" carte %d part ForEver %.2f lumieres",zone,sub,s_mapId,weight);
+        int at=std::snprintf(frame.journalPlace,size,"zone \"%.40s\" sous-zone \"%.40s\" carte %d part Azeroth Remastered %.2f lumieres",zone,sub,s_mapId,weight);
         const auto& lights=DayNight::g_areaLights;
         for(uint32_t i=0;i<lights.m_count&&at>0&&at<size-24;++i) {
             const LightRec* l=lights.m_data[i];if(!l) continue;
@@ -521,6 +565,8 @@ void Frame() {
             }
             at+=std::snprintf(frame.journalPlace+at,size-at," %d:%.2f",l->m_id,w);
         }
+        {const LightRec* zones[5];float zw[5]; // ZONESH (lot H): For Ever's zone lights, "Z" + light
+         for(int32_t i=0,n=HD::ForeverZonesHere(zones,zw);i<n&&at>0&&at<size-24;++i) at+=std::snprintf(frame.journalPlace+at,size-at," Z%d:%.2f",zones[i]->m_id,zw[i]);}
     }
     frame.nativeFogEnabled=HD::VulkanFog::ReferenceRequested();
     // Read-only snapshot of the existing water owner's plane (never a new liquid collection).
@@ -535,6 +581,7 @@ void Frame() {
     frame.surfacePolicyComplete=true;
     frame.refreshSurfacePolicy=RefreshPolicy;
     frame.height={ProbeHeight,nullptr};
+    HD::Lumen::Source::SetLiquidSource(ProbeLiquid,nullptr); // Claude BANC1: read by the floor map only with hdRendu 1 + hdLvBancs 1
     HD::Lumen::Client::Prepare(frame,extent,persistent.world,wxlvk::native::present::Completed());
 }
 }

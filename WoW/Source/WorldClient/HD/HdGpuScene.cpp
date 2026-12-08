@@ -98,6 +98,7 @@ namespace
         uint32_t         items = 0;
         Item             item[kMaxItems];
         uint32_t         stamp = 0;             // the frame it was taken in
+        uint32_t         seen = 0;              // Claude FUITE1 : la derniere image ou Take l'a demande
         uint32_t         litStamp = 0, lit = 0; // the frame it has local lights in, and which (s_lights)
         bool             animated = false;      // more than bone 0 as it is (billboards, moving bones): CM2Model::AnimateMT
         bool             live = false;
@@ -164,6 +165,8 @@ namespace
     std::unordered_map<std::string, uint32_t> s_cmdOf;
     uint32_t              s_generation = 0;
     uint32_t              s_frame = 1;
+    constexpr uint32_t    kIdleFrames = 600;              // Claude FUITE1 (voir Prune)
+    uint64_t              s_idleOut = 0, s_compactions = 0;
 
     std::vector<uint32_t> s_taken;        // this frame's, until OnAnimate
     std::vector<uint32_t> s_chosen;       // OnAnimate's, until the draw
@@ -543,11 +546,74 @@ namespace
                          static_cast<unsigned long long>(s_registered), static_cast<unsigned long long>(s_changed),
                          static_cast<unsigned long long>(s_drawFailed));
             for (int k = 0; k < 40; ++k) if (s_refusedCount[k]) std::fprintf(f, " %d=%llu", k, static_cast<unsigned long long>(s_refusedCount[k]));
-            std::fprintf(f, "\n");
+            std::fprintf(f, " ; FUITE1 : %llu sortis, %llu compactages\n", static_cast<unsigned long long>(s_idleOut),
+                         static_cast<unsigned long long>(s_compactions));
             std::fclose(f);
         }
         s_frames = s_takenTotal = s_lateLit = s_copiesTotal = s_groupsTotal = s_commandsTotal = 0;
         s_litTotal = s_lightSets = s_animatedTotal = s_wideTotal = 0;
+    }
+
+    // Claude FUITE1 (B2, 25 nov) : un objet inscrit qui n'est plus pris depuis kIdleFrames images sort du registre (il revient
+    // par Find s'il redevient visible) ; quand la plupart des commandes et groupes connus ne servent plus a aucun inscrit, ils
+    // sont compactes (indices renumerotes, cles des tables filtrees). Avant : tout restait jusqu'a la liberation de l'objet.
+
+    void Prune()
+    {
+        for (uint32_t i = 0; i < s_reg.size(); ++i)
+        {
+            const Reg& r = s_reg[i];
+            if (!r.live || s_frame - r.seen < kIdleFrames) continue;
+            Unregister(i);
+            ++s_idleOut;
+        }
+        if (s_cmd.size() < 2048) return;
+        std::vector<uint32_t> cmdMap(s_cmd.size(), UINT32_MAX), groupMap(s_group.size(), UINT32_MAX);
+        uint32_t liveCmds = 0;
+        for (const Reg& r : s_reg)
+            if (r.live)
+                for (uint32_t k = 0; k < r.items; ++k)
+                    if (cmdMap[r.item[k].cmd] == UINT32_MAX) { cmdMap[r.item[k].cmd] = 0; ++liveCmds; }
+        if (liveCmds * 3u > s_cmd.size()) return;
+        std::fill(cmdMap.begin(), cmdMap.end(), UINT32_MAX);
+        std::vector<Cmd> cmds;
+        std::vector<Group> groups;
+        cmds.reserve(liveCmds);
+        for (Reg& r : s_reg)
+        {
+            if (!r.live) continue;
+            for (uint32_t k = 0; k < r.items; ++k)
+            {
+                const uint32_t c = r.item[k].cmd;
+                if (cmdMap[c] == UINT32_MAX)
+                {
+                    const uint32_t g = s_cmd[c].group;
+                    if (groupMap[g] == UINT32_MAX)
+                    {
+                        groupMap[g] = static_cast<uint32_t>(groups.size());
+                        groups.push_back(std::move(s_group[g]));
+                    }
+                    cmdMap[c] = static_cast<uint32_t>(cmds.size());
+                    Cmd nc = s_cmd[c];
+                    nc.group = groupMap[g];
+                    cmds.push_back(nc);
+                }
+                r.item[k].cmd = cmdMap[c];
+            }
+        }
+        for (auto it = s_groupOf.begin(); it != s_groupOf.end();)
+        {
+            if (groupMap[it->second] == UINT32_MAX) it = s_groupOf.erase(it);
+            else { it->second = groupMap[it->second]; ++it; }
+        }
+        for (auto it = s_cmdOf.begin(); it != s_cmdOf.end();)
+        {
+            if (cmdMap[it->second] == UINT32_MAX) it = s_cmdOf.erase(it);
+            else { it->second = cmdMap[it->second]; ++it; }
+        }
+        s_cmd.swap(cmds);
+        s_group.swap(groups);
+        ++s_compactions;
     }
 
     /// CM2Model's bones as CM2Scene::Animate would leave them this frame (the model does nothing else).
@@ -739,6 +805,7 @@ namespace HD::GpuScene
         const uint32_t i = Find(doodad);
         if (i == UINT32_MAX) return false;
         Reg& r = s_reg[i];
+        r.seen = s_frame;
         if (r.stamp != s_frame)
         {
             // Already animated this frame by the original path (added before it was registered): not twice.
@@ -793,6 +860,7 @@ namespace HD::GpuScene
         s_copies = s_commands = s_wide = s_wideUnits = 0;
         const int mode = Mode();
         if (!mode && s_live) ClearAll();
+        if (mode && (s_frame & 63u) == 0) Prune();   // Claude FUITE1
         if (!s_taken.empty())
         {
             s_chosen.swap(s_taken);

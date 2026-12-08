@@ -23,8 +23,9 @@ namespace {
 #include "shaders/ao/HdAOBlur.spv.h"
 #include "shaders/ao/HdAOApply.spv.h"
 #include "shaders/ao/HdAOTemporal.spv.h"
+#include "shaders/ao/HdAOSsao.spv.h" // Claude SSAO1
 PassTimer::Timer s_passTimer; // HD (Claude) lot D1: GPU time of each AO pass, measure only (hdGpuPasses)
-constexpr uint32_t MaxSlots = 8, PassCount = 11, PipelineCount = 9;
+constexpr uint32_t MaxSlots = 8, PassCount = 11, PipelineCount = 10; // Claude SSAO1: 9 = For Ever's ASSAO
 // HD (Claude): row-vector 4x4 helpers in double; world positions are large, the products are not.
 bool Invert(const double* m,double* out) {
     double a[4][8];
@@ -67,6 +68,8 @@ struct Effect::Impl {
     uint32_t historyIndex = 0;
     uint64_t historySerial = 0;
     double previousView[16]{}, previousProjection[16]{};
+    // Claude AOAMB1: the apply pass (10) kept for later in the frame: its slot, descriptors and constants
+    uint64_t pendingSerial = 0; uint32_t pendingSlot = 0; Constants pendingPush{}; VkDescriptorImageInfo pendingImages[11]{};
     VkViewport previousViewport{};
     float previousJitter[2]{};
     // View position -> previous frame's work pixel (x*w, y*w) and w = previous view depth, from that frame's camera.
@@ -154,8 +157,8 @@ bool Effect::Init(const WXL_VkRenderApi* api) {
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pl.setLayoutCount=1;pl.pSetLayouts=&s->setLayout;pl.pushConstantRangeCount=1;pl.pPushConstantRanges=&push;
     if(s->CreatePipelineLayout(s->device.device,&pl,nullptr,&s->pipelineLayout)!=VK_SUCCESS) return fail("pipeline layout");
-    const uint32_t* code[PipelineCount]={kHdAOPrefilter,kHdAOMip,kHdAOMainLow,kHdAOGenerate,kHdAOMainHigh,kHdAOMainUltra,kHdAOBlur,kHdAOApply,kHdAOTemporal};
-    const size_t bytes[PipelineCount]={sizeof kHdAOPrefilter,sizeof kHdAOMip,sizeof kHdAOMainLow,sizeof kHdAOGenerate,sizeof kHdAOMainHigh,sizeof kHdAOMainUltra,sizeof kHdAOBlur,sizeof kHdAOApply,sizeof kHdAOTemporal};
+    const uint32_t* code[PipelineCount]={kHdAOPrefilter,kHdAOMip,kHdAOMainLow,kHdAOGenerate,kHdAOMainHigh,kHdAOMainUltra,kHdAOBlur,kHdAOApply,kHdAOTemporal,kHdAOSsao};
+    const size_t bytes[PipelineCount]={sizeof kHdAOPrefilter,sizeof kHdAOMip,sizeof kHdAOMainLow,sizeof kHdAOGenerate,sizeof kHdAOMainHigh,sizeof kHdAOMainUltra,sizeof kHdAOBlur,sizeof kHdAOApply,sizeof kHdAOTemporal,sizeof kHdAOSsao};
     for(uint32_t i=0;i<PipelineCount;++i) {
         VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=bytes[i];ci.pCode=code[i];
         VkShaderModule module=VK_NULL_HANDLE;
@@ -225,6 +228,7 @@ bool Effect::Record(const WXL_VkStageContext&ctx,const Settings&settings){
     const bool reuse=temporal&&s->historySerial&&ctx.serial==s->historySerial+1&&s->Reprojection(ctx,settings.halfResolution,reprojection);
     c.blur[0]=temporal?float(ctx.serial%64):0; // noise frame index; 0 = the fixed pattern
     slot.serial=s->lastSerial=ctx.serial;s_passTimer.Begin(ctx.cmd,ctx.frameSlot);s->Barrier(ctx.cmd,slot); // HD (Claude) lot D1: Begin
+    s->pendingSerial=0;
     for(uint32_t pass=0;pass<PassCount;++pass){
         if(pass==9&&!temporal){s_passTimer.Stamp(ctx.cmd,ctx.frameSlot);continue;} // HD (Claude) lot D1: Stamp
         uint32_t src=pass==7||pass>=9?6:5,dst=pass==6||pass==8?6:5;
@@ -237,10 +241,15 @@ bool Effect::Record(const WXL_VkStageContext&ctx,const Settings&settings){
         images[10]={s->sampler,s->historyInfo[previous].view,VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet writes[11]{};for(uint32_t i=0;i<11;++i){auto&d=writes[i];d.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;d.dstSet=slot.sets[pass];d.dstBinding=i;d.descriptorCount=1;d.descriptorType=i<8||i==10?VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;d.pImageInfo=&images[i];}
         s->UpdateDescriptorSets(s->device.device,11,writes,0,nullptr);
-        uint32_t pipeline=pass==0?0:pass<5?1:pass==5?2+std::min(settings.quality,3u):pass<9?6:pass==9?8:7;
+        uint32_t pipeline=pass==0?0:pass<5?1:pass==5?(settings.ssao?9:2+std::min(settings.quality,3u)):pass<9?6:pass==9?8:7; // Claude SSAO1
         Constants push=c;push.flags[0]=pass<5?pass:(pass==8?1:0);uint32_t block=pass<5?1u<<pass:1;
         if(pass==9){std::memcpy(push.screen,reprojection,16);std::memcpy(push.depth,reprojection+4,16);std::memcpy(push.params,reprojection+8,16);
             push.blur[0]=16;push.blur[1]=reuse?1.0f:0.0f;push.blur[2]=.02f;push.blur[3]=.04f;} // max frames, history usable, clamp margin, depth tolerance
+        if(pass==5&&settings.ssao){push.params[2]=ClampSetting(settings.ssaoPower,3,.5f,5);push.params[3]=ClampSetting(settings.ssaoMultiplier,3,0,5);
+            push.blur[1]=ClampSetting(settings.ssaoHorizon,.1f,0,.5f);push.blur[2]=ClampSetting(settings.ssaoClamp,1,0,1);push.blur[3]=ClampSetting(settings.ssaoDetail,0,0,5);} // Claude SSAO1
+        if(pass==10){ // Claude AOAMB1: the apply pass waits for RecordApply (the AO stays readable: GENERAL, after the last barrier)
+            s->pendingSerial=ctx.serial;s->pendingSlot=ctx.frameSlot;s->pendingPush=push;std::memcpy(s->pendingImages,images,sizeof images);
+            s_passTimer.Stamp(ctx.cmd,ctx.frameSlot);break;} // HD (Claude) lot D1: the 11th stamp here (the apply pass, when it runs, is timed as the stage HD.AO.Apply)
         uint32_t w=pass==10?s->width:(s->aoWidth+block-1)/block,h=pass==10?s->height:(s->aoHeight+block-1)/block;
         s->CmdBindPipeline(ctx.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,s->pipeline[pipeline]);s->CmdBindDescriptorSets(ctx.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,s->pipelineLayout,0,1,&slot.sets[pass],0,nullptr);
         s->CmdPushConstants(ctx.cmd,s->pipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof push,&push);s->CmdDispatch(ctx.cmd,(w+7)/8,(h+7)/8,1);s->Between(ctx.cmd);s_passTimer.Stamp(ctx.cmd,ctx.frameSlot); // HD (Claude) lot D1: Stamp
@@ -250,6 +259,25 @@ bool Effect::Record(const WXL_VkStageContext&ctx,const Settings&settings){
     for(int i=0;i<16;++i){s->previousView[i]=ctx.scene->view[i];s->previousProjection[i]=ctx.scene->projection[i];}
     s->previousViewport=ctx.viewport;s->previousJitter[0]=settings.extraJitterX;s->previousJitter[1]=settings.extraJitterY;s->havePrevious=true;
     s->error="";return true;
+}
+// Claude AOAMB1: the AO's final image and its depths for frame `serial`, while its apply pass is still to come
+bool Effect::Pending(uint64_t serial,VkImageView& ao,VkImageView& z0) const {
+    auto*s=state_;if(!s||!serial||s->pendingSerial!=serial)return false;
+    ao=s->pendingImages[7].imageView;z0=s->pendingImages[1].imageView;return ao&&z0;
+}
+// Claude AOAMB1: the apply pass (10), later in the same frame; skipped when the sun's apply pass took the AO (taken)
+bool Effect::RecordApply(const WXL_VkStageContext& ctx,bool taken){
+    auto*s=state_;if(!s||!s->pendingSerial||s->pendingSerial!=ctx.serial||ctx.frameSlot!=s->pendingSlot){if(s)s->pendingSerial=0;return false;}
+    s->pendingSerial=0;
+    if(taken)return true;
+    if(!ctx.cmd||!ctx.colorView||ctx.colorFormat!=VK_FORMAT_R8G8B8A8_UNORM||ctx.colorLayout!=VK_IMAGE_LAYOUT_GENERAL){s->error="GTAO apply: colour not ready";return false;}
+    auto&slot=s->slots[ctx.frameSlot];
+    VkDescriptorImageInfo images[11];std::memcpy(images,s->pendingImages,sizeof images);images[9]={VK_NULL_HANDLE,ctx.colorView,ctx.colorLayout};
+    VkWriteDescriptorSet writes[11]{};for(uint32_t i=0;i<11;++i){auto&d=writes[i];d.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;d.dstSet=slot.sets[10];d.dstBinding=i;d.descriptorCount=1;d.descriptorType=i<8||i==10?VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;d.pImageInfo=&images[i];}
+    s->UpdateDescriptorSets(s->device.device,11,writes,0,nullptr);
+    s->CmdBindPipeline(ctx.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,s->pipeline[7]);s->CmdBindDescriptorSets(ctx.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,s->pipelineLayout,0,1,&slot.sets[10],0,nullptr);
+    s->CmdPushConstants(ctx.cmd,s->pipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof s->pendingPush,&s->pendingPush);s->CmdDispatch(ctx.cmd,(s->width+7)/8,(s->height+7)/8,1);
+    s->Between(ctx.cmd);return true;
 }
 bool Effect::Shutdown(uint64_t completed) {
     auto* s=state_;if(!s) return true;
@@ -274,8 +302,12 @@ Effect effect;
 Settings config;
 const WXL_VkRenderApi* renderApi=nullptr;
 void* registration=nullptr;
+void* applyRegistration=nullptr; // Claude AOAMB1: the apply pass, at the old place (after the lamps), when the sun did not take the AO
+CVar* ambiance=nullptr; // Claude AOAMB1
+bool fusedAllowed=false;uint64_t takenSerial=0; // Claude AOAMB1
 CVar* gpuPasses=nullptr; // HD (Claude) lot D1
 CVar *enabled=nullptr,*radius=nullptr,*strength=nullptr,*debug=nullptr,*half=nullptr,*normals=nullptr,*info=nullptr,*quality=nullptr,*temporal=nullptr;
+CVar *ssao=nullptr,*ssaoMultiplier=nullptr,*ssaoPower=nullptr,*ssaoHorizon=nullptr,*ssaoClamp=nullptr,*ssaoDetail=nullptr; // Claude SSAO1
 bool gbRequested=false;
 const char* lastInfo="";
 CVar* Var(const char* name,const char* help,const char* value,uint32_t flags=1) {
@@ -287,6 +319,18 @@ void Info(const char* value) {
 }
 int __cdecl Wanted(void*) {return config.enabled?1:0;}
 void __cdecl Stage(void*,const WXL_VkStageContext* ctx) {if(ctx) Record(*ctx);}
+// Claude AOAMB1: the apply pass at the AO's old place, unless the sun's apply pass took the AO of this frame
+void __cdecl ApplyStage(void*,const WXL_VkStageContext* ctx) {
+    if(!ctx)return;const bool taken=takenSerial==ctx->serial;
+    if(effect.RecordApply(*ctx,taken)&&fusedAllowed)
+        Info(taken?(config.ssao?"Vulkan ASSAO For Ever (hdAOSsao 1), on the ambient only (AOAMB1)":"Vulkan XeGTAO, on the ambient only (AOAMB1)")
+                  :"AOAMB1: the sun pass did not take the AO this frame, the whole image (as before)");
+}
+}
+bool TakeFused(uint64_t serial,Fused& out) {
+    if(!fusedAllowed||!serial||takenSerial==serial)return false;
+    VkImageView ao=VK_NULL_HANDLE,z0=VK_NULL_HANDLE;if(!effect.Pending(serial,ao,z0))return false;
+    takenSerial=serial;out.ao=ao;out.z0=z0;out.strength=ClampSetting(config.strength,.85f,0,3);out.half=config.halfResolution;return true;
 }
 bool Init() {
     if(registration) return true;
@@ -298,6 +342,13 @@ bool Init() {
     normals=Var("hdAONormals","HD: 0 depth normals (reference) / 1 valid wxl G-buffer normals","0");
     quality=Var("hdAOQuality","HD: XeGTAO 0 low / 1 medium / 2 high / 3 ultra","1");
     temporal=Var("hdAOTemporal","HD: GTAO 1 accumulates over frames (removes the grain) / 0 single frame","1");
+    ssao=Var("hdAOSsao","HD (Claude SSAO1): 1 = SSAO de For Ever (ASSAO qualite 2) a la place du GTAO, 0 = GTAO","0");
+    ssaoMultiplier=Var("hdSsaoForce","HD (Claude SSAO1): SSAO For Ever, force (ShadowMultiplier), 3 = For Ever (SSAOSettings 116)","3");
+    ssaoPower=Var("hdSsaoPuissance","HD (Claude SSAO1): SSAO For Ever, puissance (ShadowPower), 3 = For Ever (SSAOSettings 116)","3");
+    ssaoHorizon=Var("hdSsaoHorizon","HD (Claude SSAO1): SSAO For Ever, seuil d horizon, 0.1 = For Ever (SSAOSettings 116)","0.1");
+    ssaoClamp=Var("hdSsaoPlafond","HD (Claude SSAO1): SSAO For Ever, plafond (ShadowClamp), 1 = For Ever (SSAOSettings 116)","1");
+    ssaoDetail=Var("hdSsaoDetail","HD (Claude SSAO1): SSAO For Ever, detail des voisins (DetailShadowStrength), 0 = For Ever (SSAOSettings 116)","0");
+    ambiance=Var("hdAOAmbiance","HD (Claude AOAMB1) mode For Ever (hdRendu 1) : 1 = l AO assombrit seulement la lumiere d ambiance (le soleil, ses reflets et les lampes ne sont plus assombris), posee par la passe du soleil (une passe de moins) ; 0 = l AO sur toute l image (avant)","1");
     info=Var("hdAOInfo","HD: ambient occlusion status","off",0);
     // HD (Claude) lot D1: measure only, set back to 0 at every start
     gpuPasses=Var("hdGpuPasses","HD: 1 = GPU time of each AO and sun shadow pass in Logs\\ao-gpu.txt and Logs\\soleil-gpu.txt every 2 s (measure only, off at every start)","0",0);
@@ -305,10 +356,16 @@ bool Init() {
     renderApi=wxl::ScriptMgr::GetInterface<const WXL_VkRenderApi>(WXL_VK_RENDER_API_NAME,WXL_VK_RENDER_API_VERSION);
     if(!renderApi || renderApi->structSize<offsetof(WXL_VkRenderApi,UnregisterStage)+sizeof(renderApi->UnregisterStage) ||
         !renderApi->RegisterStage || !renderApi->UnregisterStage || !effect.Init(renderApi)) {Info("AO Vulkan: Init failed");return false;}
-    WXL_VkStageDesc desc{};desc.structSize=sizeof desc;desc.point=WXL_VK_POINT_AFTER_OPAQUE_WORLD;desc.order=100;
-    desc.flags=WXL_VK_STAGE_NEEDS_DEPTH|WXL_VK_STAGE_WRITES_COLOR;desc.Wanted=Wanted;desc.Run=Stage;
+    // Claude AOAMB1: the AO is worked out before the sun's apply pass (order 50), which may put it on the ambient part; its own
+    // apply pass stays at the old place (100, after the lamps) for the frames where the sun did not take it.
+    WXL_VkStageDesc desc{};desc.structSize=sizeof desc;desc.point=WXL_VK_POINT_AFTER_OPAQUE_WORLD;desc.order=40;
+    desc.flags=WXL_VK_STAGE_NEEDS_DEPTH;desc.Wanted=Wanted;desc.Run=Stage;
     registration=renderApi->RegisterStage(&desc,"HD.AO");
     if(!registration) {effect.Shutdown(0);Info("AO Vulkan: stage registration failed");return false;}
+    WXL_VkStageDesc apply{};apply.structSize=sizeof apply;apply.point=WXL_VK_POINT_AFTER_OPAQUE_WORLD;apply.order=100;
+    apply.flags=WXL_VK_STAGE_NEEDS_DEPTH|WXL_VK_STAGE_WRITES_COLOR;apply.Wanted=Wanted;apply.Run=ApplyStage;
+    applyRegistration=renderApi->RegisterStage(&apply,"HD.AO.Apply");
+    if(!applyRegistration) {renderApi->UnregisterStage(registration);registration=nullptr;effect.Shutdown(0);Info("AO Vulkan: stage registration failed");return false;}
     Info("off");return true;
 }
 void Resize() {
@@ -318,7 +375,12 @@ void Resize() {
     config.quality=quality?uint32_t(std::clamp(quality->m_intValue,0,3)):1;
     config.temporal=!temporal || temporal->m_intValue!=0;
     config.debug=debug && debug->m_intValue!=0;config.halfResolution=half && half->m_intValue!=0;
+    config.ssao=ssao&&ssao->m_intValue!=0; // Claude SSAO1
+    config.ssaoMultiplier=ssaoMultiplier?ssaoMultiplier->m_floatValue:3;config.ssaoPower=ssaoPower?ssaoPower->m_floatValue:3;
+    config.ssaoHorizon=ssaoHorizon?ssaoHorizon->m_floatValue:.1f;config.ssaoClamp=ssaoClamp?ssaoClamp->m_floatValue:1;config.ssaoDetail=ssaoDetail?ssaoDetail->m_floatValue:0;
     config.useGBufferNormals=normals && normals->m_intValue!=0;
+    {CVar* rendu=CVar::LookupRegistered("hdRendu"); // Claude AOAMB1: For Ever mode only (Ma version as it was)
+     fusedAllowed=config.enabled&&!config.debug&&ambiance&&ambiance->m_intValue!=0&&rendu&&rendu->m_intValue==1;}
     bool want=config.enabled && config.useGBufferNormals;
     bool gbApi=renderApi->structSize>=offsetof(WXL_VkRenderApi,RequestGBuffer)+sizeof(renderApi->RequestGBuffer) && renderApi->RequestGBuffer;
     if(gbApi && want!=gbRequested) {renderApi->RequestGBuffer(want?1:0);gbRequested=want;}
@@ -328,18 +390,20 @@ void Resize() {
         Info("AO Vulkan: Resize failed; frame skipped");
 }
 void Record(const WXL_VkStageContext& ctx) {
-    {static const char* const names[11]={"0 profondeur","1 mip 1","2 mip 2","3 mip 3","4 mip 4","5 GTAO","6 flou 1","7 flou 2","8 flou 3","9 temporel","10 application"}; // HD (Claude) lot D1
+    {static const char* const names[11]={"0 profondeur","1 mip 1","2 mip 2","3 mip 3","4 mip 4","5 GTAO","6 flou 1","7 flou 2","8 flou 3","9 temporel","10 application (si elle tourne : zone HD.AO.Apply)"}; // HD (Claude) lot D1
      s_passTimer.Poll(gpuPasses&&gpuPasses->m_intValue!=0,"Logs\\ao-gpu.txt","AO",names,11);}
     if(!effect.Record(ctx,config)) {Info(effect.Error());return;}
     static const char* const names[2][2][2]={{{"Vulkan XeGTAO: full resolution","Vulkan XeGTAO: full resolution, temporal"},
         {"Vulkan XeGTAO: bilateral half resolution","Vulkan XeGTAO: bilateral half resolution, temporal"}},
         {{"Vulkan XeGTAO: debug","Vulkan XeGTAO: debug, temporal"},{"Vulkan XeGTAO: debug, half resolution","Vulkan XeGTAO: debug, half resolution, temporal"}}};
-    Info(names[config.debug][config.halfResolution][config.temporal]);
+    if(fusedAllowed)return; // Claude AOAMB1: the status is set by the apply stage, once it knows who put the AO in
+    Info(config.ssao?(config.debug?"Vulkan ASSAO For Ever (hdAOSsao 1): debug":"Vulkan ASSAO For Ever (hdAOSsao 1)"):names[config.debug][config.halfResolution][config.temporal]); // Claude SSAO1
 }
 void SetSubpixelOffset(float x,float y) {config.extraJitterX=x;config.extraJitterY=y;}
 bool Shutdown() {
     if(!renderApi && !registration) return true;
     if(registration) {renderApi->UnregisterStage(registration);registration=nullptr;}
+    if(applyRegistration) {renderApi->UnregisterStage(applyRegistration);applyRegistration=nullptr;} // Claude AOAMB1
     if(gbRequested && renderApi && renderApi->RequestGBuffer) {renderApi->RequestGBuffer(0);gbRequested=false;}
     // Engine-owner shutdown only: ask the backend to finish its own submitted serial, not vkQueueWaitIdle.
     // An open frame must be submitted by the backend first; this path never runs inside Record/Resize.

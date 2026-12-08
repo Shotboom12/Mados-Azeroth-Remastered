@@ -40,3 +40,11 @@ The existing `lampdata.bin` exclusion remains in place. The supplied `ThirdParty
 
 Credits remain with Madominator for the renderer and Saty for the base x64 decompilation, alongside existing third-party notices. The source was not compiled, installed or launched; exact reproduction of the downloadable binary is unverified.
 
+## December 7, 2026 source update
+
+Madominator supplied `Code-source-2026-12-07.zip` inside `Code-source-2026-12-07.zip.zip` and the separate `patch-PLUIE3-2026-12-07.zip`. The source and rain-lighting patch are incorporated together. Applying `pluie3.patch` to the source produced the same three files as the full replacements in the patch archive.
+
+- Source ZIP SHA-256: `031d6c047d6ca13726f0aa6dca06dde530e5c90ee0f2d021844ec20d59e6f826`.
+- PLUIE3 ZIP SHA-256: `e365d7a4f20457809cc90d31250d62553a137d8bcff193ac61a0fe2354e1389d`.
+
+The import follows the repository's existing exclusions for the lamp data table and the NVIDIA DLSS SDK, and retains the DLSS license notice. The separate player ZIP and its checksum manifest are outside the source import. The [upstream README](docs/upstream-20261207-README.md) is preserved alongside the earlier publication notes.

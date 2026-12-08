@@ -484,6 +484,10 @@ namespace wxlvk::native::present
     /// nothing unless this frame's Save succeeded. False: nothing kept / nothing put back.
     bool SaveSceneDepth(VkCommandBuffer cmd);
     bool RestoreSceneDepth(VkCommandBuffer cmd);
+    /// Claude EAUPROF1 (2026-12-06): between the liquids and RestoreSceneDepth, copies the depth with the Cata water
+    /// (SAMPLED, shader-read layout); WaterDepth hands it for the rest of the same frame. False: none this frame.
+    bool KeepWaterDepth(VkCommandBuffer cmd);
+    bool WaterDepth(VkImageView& view, VkImageLayout& layout);
 
 #ifdef WOWDECOMP_FSR
     // --- the FSR world target (src/native/present/WorldTarget.cpp) ---------------------------------------

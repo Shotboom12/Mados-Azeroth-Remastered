@@ -45,6 +45,11 @@ namespace wxlvk::native::present::detail
             std::swap(s.depthSavedView, w.depthSavedView);
             std::swap(s.depthSavedBlock, w.depthSavedBlock);
             std::swap(s.depthSavedLayout, w.depthSavedLayout);
+            std::swap(s.depthWater, w.depthWater);   // Claude EAUPROF1
+            std::swap(s.depthWaterView, w.depthWaterView);
+            std::swap(s.depthWaterBlock, w.depthWaterBlock);
+            std::swap(s.depthWaterLayout, w.depthWaterLayout);
+            std::swap(s.depthWaterSerial, w.depthWaterSerial);
             std::swap(s.extent, w.extent);
             for (uint32_t i = 0; i < kGBufferAttachments; ++i)
             {
@@ -89,6 +94,9 @@ namespace wxlvk::native::present::detail
             Release(w.depth, w.depthView, w.depthBlock, serial, now);
             Release(w.depthSaved, w.depthSavedView, w.depthSavedBlock, serial, now);   // Claude FSRFIX1
             w.depthSavedLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            Release(w.depthWater, w.depthWaterView, w.depthWaterBlock, serial, now);   // Claude EAUPROF1
+            w.depthWaterLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            w.depthWaterSerial = ~0ull;
             w.depthExtent      = VkExtent2D{ 0, 0 };
             for (uint32_t i = 0; i < kGBufferAttachments; ++i) Release(w.gbufImage[i], w.gbufView[i], w.gbufBlock[i], serial, now);
             Release(w.fsrDepth, serial, now);

@@ -9,8 +9,16 @@
 #ifndef FOG_PASS
 #define FOG_PASS 0
 #endif
+#if FOG_PASS == 6
+layout(local_size_x=4,local_size_y=4,local_size_z=4) in; // GRILLE1: volumefogtemporalblend's 4x4x4 groups
+#elif FOG_PASS == 12
+layout(local_size_x=64) in; // LAMPES2: one group per lamp cluster, 64 lamps tested at a time
+#else
 layout(local_size_x=8,local_size_y=8) in;
-layout(std140,set=0,binding=0) uniform Params {vec4 r[34];vec4 viewport;vec4 extra;uvec4 flags;} fog;
+#endif
+// GRILLE1 (Claude 2026-12-01): grid[] = For Ever's froxel grid (passes 5..8), see GridParams in HdVulkanFog.h
+// BANC3 (Claude 2026-12-04): bank[] = the Lumenveil banks put in the grid (pass 5), see BankInputs in HdVulkanFog.h
+layout(std140,set=0,binding=0) uniform Params {vec4 r[34];vec4 viewport;vec4 extra;uvec4 flags;vec4 classic[56];vec4 grid[40];vec4 bank[48];vec4 noise[12];} fog;
 layout(set=0,binding=1) uniform sampler2D DepthTex;
 layout(set=0,binding=2,rgba8) uniform image2D Frame;
 layout(set=0,binding=3) uniform sampler2D Raw0;
@@ -21,6 +29,42 @@ layout(set=0,binding=7) uniform sampler2DShadow Compare1;
 layout(set=0,binding=8) uniform sampler2DShadow Compare2;
 layout(set=0,binding=9,rgba16f) uniform image2D ScatterA;
 layout(set=0,binding=10,rgba16f) uniform image2D ScatterB;
+// GRILLE1: the froxel volumes. Inj = this frame's injection (pass 5), then the integrated volume (pass 7 writes it
+// over the injection, which pass 6 has used up); HistCur/HistPrev = the temporally blended injection, ping-pong.
+layout(set=0,binding=11,rgba16f) uniform image3D Inj;
+layout(set=0,binding=12) uniform sampler3D InjTex;
+layout(set=0,binding=13) uniform sampler3D HistPrev;
+layout(set=0,binding=14,rgba16f) uniform image3D HistCur;
+layout(set=0,binding=15) uniform sampler2D BlueNoise;
+layout(set=0,binding=16) uniform sampler2D Raw3;
+layout(set=0,binding=17) uniform sampler2DShadow Compare3;
+layout(set=0,binding=18) uniform sampler3D FinalTex; // GRILLE2: this frame's blended (final) volume, read by the application
+// PAGES1 (Claude 2026-12-01): For Ever's far shadow map by pages (its t9 atlas + t10 page table, volumefogglobalfog).
+// PageTable: one uint per page of each level (layer = level): bits 1 and 2 = resident, bits 11..17 / 4..10 = the
+// page's place in the atlas. PageAtlas: the depth atlas (R32F view), PageAtlasU the same image as R32UI (the page
+// rendering keeps the depth nearest the sun with atomicMin). Tiles/Heights: the terrain the pages are drawn from.
+layout(set=0,binding=19) uniform usampler2DArray PageTable;
+layout(set=0,binding=20) uniform sampler2D PageAtlas;
+layout(set=0,binding=21,r32ui) uniform uimage2D PageAtlasU;
+layout(std430,set=0,binding=22) readonly buffer TileList {vec4 tiles[];};
+layout(std430,set=0,binding=23) readonly buffer HeightList {float heights[];};
+// BANC3: Lumenveil's drift noise (3D, wrapped, mips) and its floor map (sol, -, lac, mer), read by the grid's fill
+layout(set=0,binding=24) uniform sampler3D BankNoise;
+layout(set=0,binding=25) uniform sampler2D BankFloor;
+// BRUIT1 (Claude 2026-12-06): For Ever's fog noise volume (its t2, ours made by the engine), wrapped
+layout(set=0,binding=26) uniform sampler3D FogNoise;
+// PHASE1 (Claude 2026-12-06): For Ever's phase table (its t8, volumefogglobalfog), ours made by the engine: u = the angle
+// to the sun as For Ever reads it, v = the layer's g; linear, clamped (its s1)
+layout(set=0,binding=27) uniform sampler2D PhaseTable;
+// LAMPES1 (Claude 2026-12-07): For Ever's lamps in the fog (volumefoglightscatter). FogLamps: 2 vec4 per lamp (position
+// from the camera in yards + reach, colour + 0); LampClusters: For Ever's 33 uints per cluster (count, then up to 32 lamp
+// indices), a cluster = 16 x 16 cells x 8 slices, built each frame on the GPU by pass 12 (LAMPES2), as For Ever does.
+layout(std430,set=0,binding=28) readonly buffer FogLampList {vec4 fogLamps[];};
+#if FOG_PASS == 12
+layout(std430,set=0,binding=29) writeonly buffer LampClusterList {uint lampClusters[];};
+#else
+layout(std430,set=0,binding=29) readonly buffer LampClusterList {uint lampClusters[];};
+#endif
 #define c_screen fog.r[0]
 #define c_proj fog.r[1]
 #define c_rot0 fog.r[2]
@@ -32,6 +76,19 @@ layout(set=0,binding=10,rgba16f) uniform image2D ScatterB;
 #define c_range fog.r[8]
 #define c_shadow fog.r[33]
 #define saturate(x) clamp(x,0.0,1.0)
+// FEFOG1 (Claude 2026-11-30), For Ever exact only. c_range.z bit 4 = the exact fast path (same image: the work whose
+// result is known is skipped, the blurs read each view depth once); c_range.w = 1, 2 or 4: the march at 1/1, 1/2 or
+// 1/4 of the screen on each axis, blurred there, then brought up to the screen by depth (as BRUME2 does).
+bool FastPath(){return (int(c_range.z+0.5)&4)!=0;}
+// proof (hdRenduFeRapide 2): every pass works out the fast and the plain path and compares them bit for bit; the
+// frame becomes green where all are equal, magenta where one differs. Witness (3): the plain march takes the next
+// pixel's jitter, so the proof must find differences.
+bool Proof(){return (int(c_range.z+0.5)&8)!=0;}
+bool Witness(){return (int(c_range.z+0.5)&16)!=0;}
+int gFastMode=-1; // the proof forces one path (1 fast, 0 plain); -1 = FastPath()
+int MarchScale(){return clamp(int(c_range.w+0.5),1,4);}
+// the screen pixel a reduced march pixel stands for (the middle of its block)
+ivec2 Rep(ivec2 low,int s){return min(low*s+ivec2(s/2),imageSize(Frame)-1);}
 float ShadowSample(int index,vec3 p) {
     vec2 uv=p.xy*.5+.5;
     if(c_shadow.y>.5) {
@@ -52,11 +109,39 @@ float SunVisible(vec3 p) {
     }
     return 1;
 }
+// TRAME1 (Claude 2026-12-06): the frame is 8 bits a channel, so a soft gradient (the sun's glow in the fog) came out
+// in steps that the bloom and the grading made into rings. A triangular noise of +-1 step, fixed per pixel
+// (interleaved gradient noise), before the 8-bit store melts the steps; the mean colour is unchanged.
+float TrameIgn(vec2 p) {return fract(52.9829189*fract(dot(p,vec2(.06711056,.00583715))));}
+vec3 Trame(vec3 c, ivec2 p) {return c+(TrameIgn(vec2(p))+TrameIgn(vec2(p)+vec2(47.,17.))-1.)/255.;}
 // Henyey-Greenstein, 1 toward the sun
 float Phase(float c, float g) {
     g = clamp(g, -0.95, 0.95);
     float k = (1.0 - g) / sqrt(max(1.0 + g * g - 2.0 * g * c, 1e-4));
     return k * k * k;
+}
+// PHASE1: volumefogglobalfog's phase, line for line: u = 1 - ((1 - cos) / 2)^(1/3) (cos toward the sun: u = 1 looking at
+// it, the table's finest steps there), v = g, one linear read of the table
+float PhaseFe(float cosSun, float g) {
+    float u = 1.0 - pow(max(0.5 - 0.5 * cosSun, 0.0), 1.0 / 3.0);
+    return textureLod(PhaseTable, vec2(u, g), 0.0).r;
+}
+// BRUIT1: volumefogglobalfog's noise (bit 4) for layer i at a world point, line for line: the two octaves (bits 8, 16)
+// summed, x 1 / octaves on (its cb[28].w), its S curve, density x (1 + strength (f - 1)), the colour toward the tint by
+// strength (1 - f). BRUIT2 (Claude 2026-12-06): shared by the grid's fill and the per-pixel march.
+void FogNoiseLayer(int i, vec3 world, inout float den, inout vec3 own) {
+    vec4 nt = fog.noise[i * 4 + 2];
+    if (nt.w <= 0.0) return;
+    vec4 nk = fog.noise[i * 4 + 3]; float n = 0.0;
+    if (nk.y > .5) {vec4 o = fog.noise[i * 4]; n += textureLod(FogNoise, fract((world - o.xyz) * o.w), 0.).r;}
+    if (nk.z > .5) {vec4 o = fog.noise[i * 4 + 1]; n += textureLod(FogNoise, fract((world - o.xyz) * o.w), 0.).r;}
+    float y = n * nk.x;
+    float dl = y - .527778; dl = dl >= 0. ? max(dl, 1e-5) : min(dl, -1e-5);
+    float dh = .472222 - y; dh = dh >= 0. ? max(dh, 1e-5) : min(dh, -1e-5);
+    float f = y < .5 ? -.055556 * y * y / dl : 1. + .055556 * (1. - y) * (1. - y) / dh;
+    float g = 1. + nt.w * (f - 1.);
+    den *= g;
+    own = mix(own, nt.rgb, 1. - g);
 }
 
 // The view ray of a pixel: raw depth, view-space direction (z = 1), view depth, sky flag, world distance/direction.
@@ -81,13 +166,98 @@ Ray PixelRay(vec2 fullUV, vec2 uv) {
     // extra.z = the height of the plane the Cata water's mirror chose this frame (extra.w = 1 when there is one).
     if (fog.extra.w > 0.5 && ray.dir.z < -1e-4) {
         float t = (fog.extra.z - c_cam.z) / ray.dir.z;
-        if (t > 0.0 && (ray.sky || t < ray.dist)) { ray.sky = false; ray.dist = t; ray.zv = t / length(w); }
+        // EAUPROF1 (Claude 2026-12-06): the depth read above already holds the water surface (the depth with the Cata
+        // water, HdVulkanFog.cpp); the plane only cuts the sky (open sea past the drawn water)
+        if (t > 0.0 && ray.sky) { ray.sky = false; ray.dist = t; ray.zv = t / length(w); }
     }
     return ray;
 }
 
+// HD FOG2 (Claude 2026-11-28): For Ever's volume fog (volumefogglobalfog + volumefogcompute), per pixel.
+// 64 slices of view depth, cubic: slice k spans far*((k+j)/64)^3 .. far*((k+j+1)/64)^3, j = per-pixel jitter in
+// -0.5..0.5 (For Ever: blue noise + golden ratio per frame), sampled at the slice centre (k+j+0.5).
+// Each layer: x = distance - start; density = d * thickness * saturate(x / thickness) * (1 + strength *
+// saturate(x / far)^exponent) * height fades; shadow: density * mix(shadowMul, 1, S), colour mix(shadow, base, S),
+// sun term = phase * sun colour * S. Integration: L += T * rgb * (1 - e^-sigma) / sigma, T *= e^-sigma.
+// For Ever reads the volume at the pixel's depth; here the last slice is cut at the surface (same sum, no
+// froxel blur). The sky takes the whole volume, as For Ever's composite clamps the depth to far.
+// The 3D noise (BRUIT2) and the phase table (PHASE1) as in the grid; both textures are ours (For Ever's t2 and t8
+// are not in our files): the table holds the Henyey-Greenstein curve of the layer's g, 1 toward the sun.
+vec4 ScatterForEver(vec2 vpos, Ray ray) {
+    // CIEL1 (Claude 2026-11-29, For Ever exact test): the sky keeps its own colours, the volume fog only on the world
+    if (ray.sky && fog.flags.w != 0u) return vec4(0.0, 0.0, 0.0, 1.0);
+    vec3 dir = ray.dir;
+    float rayLen = length(ray.v); // ray length per unit of view depth
+    float far = c_range.x;
+    float zEnd = ray.sky ? far : min(ray.zv, far);
+    float cosSun = dot(dir, c_sun.xyz);
+    vec3 sunCol[3] = vec3[3](fog.r[10].rgb * PhaseFe(cosSun, fog.r[10].w), fog.r[15].rgb * PhaseFe(cosSun, fog.r[15].w),
+                             fog.r[20].rgb * PhaseFe(cosSun, fog.r[20].w)); // PHASE1
+    vec3 useShadow = vec3(fog.r[11].w, fog.r[16].w, fog.r[21].w);
+    float jitter = fract(52.9829189 * fract(dot(vpos, vec2(0.06711056, 0.00583715)))) - 0.5;
+    if ((int(c_range.z + 0.5) & 1) != 0) jitter = 0.0; // LIGNES1 test (hdRenduFeLignes bit 1): no per-pixel jitter
+    float T = 1.0;
+    vec3 L = vec3(0.0);
+    bool fast = gFastMode < 0 ? FastPath() : gFastMode == 1;
+    for (int k = 0; k < 64; k++) {
+        float a = float(k) + jitter;
+        float u0 = max(a, 0.0) / 64.0, u1 = (a + 1.0) / 64.0, um = (a + 0.5) / 64.0;
+        float z0 = far * u0 * u0 * u0;
+        if (z0 >= zEnd) break;
+        float zFull = far * u1 * u1 * u1;
+        float z1 = min(zFull, zEnd);
+        // a slice cut by the surface is sampled at the middle of its visible part
+        float zm = z1 < zFull ? 0.5 * (z0 + z1) : clamp(far * um * um * um, z0, z1);
+        float thick = max((z1 - z0) * rayLen, 1e-4);
+        float d = zm * rayLen;
+        float h = c_cam.z + dir.z * d;
+        float lit = -1.0;
+        float sigma = 0.0;
+        vec3 rgb = vec3(0.0);
+        for (int i = 0; i < 3; i++) {
+            int b = 9 + i * 5;
+            float layerDen = fog.r[b].w;
+            if (layerDen <= 0.0) continue;
+            float x = d - fog.r[b + 2].x;
+            float cov = saturate(x / thick);
+            if (cov <= 0.0) continue;
+            float ramp, fade;
+            if (fast) { // FEFOG1: a term whose rate is 0 is exactly 1 (1 + 0 x finite, saturate(exp(0))): not worked out
+                ramp = fog.r[b + 2].y == 0.0 ? 1.0 : 1.0 + fog.r[b + 2].y * pow(max(saturate(max(x, 0.0) / far), 1e-6), fog.r[b + 2].z);
+                float top = fog.r[b + 3].x == 0.0 ? 1.0 : saturate(exp(-fog.r[b + 3].x * (h - fog.r[b + 3].y)));
+                float bottom = fog.r[b + 3].z == 0.0 ? 1.0 : saturate(exp(fog.r[b + 3].z * (h - fog.r[b + 3].w)));
+                fade = top * bottom;
+            } else {
+                ramp = 1.0 + fog.r[b + 2].y * pow(max(saturate(max(x, 0.0) / far), 1e-6), fog.r[b + 2].z);
+                fade = saturate(exp(-fog.r[b + 3].x * (h - fog.r[b + 3].y))) * saturate(exp(fog.r[b + 3].z * (h - fog.r[b + 3].w)));
+            }
+            float den = layerDen * thick * cov * ramp * fade;
+            if (den <= 0.0) continue;
+            float S = 1.0;
+            if (useShadow[i] > 0.0) {
+                if (lit < 0.0) lit = c_shadow.z != 0.0 ? SunVisible(ray.v * zm) * c_shadow.z : 0.0;
+                S = mix(1.0, lit, useShadow[i]);
+            }
+            den *= mix(fog.r[b + 4].w, 1.0, S);
+            vec3 own = mix(fog.r[b + 4].rgb, fog.r[b].rgb, S);
+            // BRUIT2 (Claude 2026-12-06): the noise here too, as in the grid (same point: the slice's sample on the ray)
+            FogNoiseLayer(i, c_cam.xyz + dir * d, den, own);
+            vec3 col = own + sunCol[i] * S;
+            sigma += den;
+            rgb += col * den;
+        }
+        if (sigma > 0.0) {
+            float Ts = exp(-sigma);
+            L += T * rgb * ((1.0 - Ts) / sigma);
+            T *= Ts;
+        }
+    }
+    return vec4(L, T);
+}
+
 // The march: in-scattered light (linear) in rgb, transmittance in a.
 vec4 Scatter(vec2 vpos, Ray ray) {
+    if (fog.flags.y != 0u) return ScatterForEver(vpos, ray);
     vec3 dir = ray.dir;
     vec3 vdir = ray.v / length(ray.v); // view-space direction (same length as the world one)
     // each layer's colour only depends on the direction
@@ -148,8 +318,75 @@ vec4 Scatter(vec2 vpos, Ray ray) {
     return vec4(L, T);
 }
 
-vec3 Composite(vec3 sceneRGB, vec4 fogLT) {
+// RENDU1 (Claude 2026-11-28): For Ever's classic surface fog, the loop of its terrain shader (terrain.bls, the
+// cb5[168].y == 0 branch) line for line. v = camera to surface (world, z up), surf = the lit surface (linear).
+// Entry rows = WebWowViewerCpp PSFog: 0 densityParams, 1 classicFogParams, 2 heightPlane, 3 colour/heightRate,
+// 4 heightDensity/endColour, 5 sunAngle/sunColour, 6 heightColour/endFogDistance, 7 sunPercentage, 8 sunDir/zScalar,
+// 9..11 curves, 12 mainEnd/mainStart/legacyScalar/blendAlpha, 13 heightEndColour/fogStartOffset.
+// As in For Ever, the colours come from the first entry, the distances from each entry; entries add by weight.
+float Poly(vec4 c, float x) { return c.x * x * x * x + c.y * x * x + c.z * x + c.w; }
+vec3 ClassicFog(vec3 surf, vec3 v) {
+    int count = int(min(fog.flags.z, 4u));
+    float d2 = max(dot(v, v), 1e-8);
+    float d = sqrt(d2);
+    vec3 n = v * inversesqrt(d2);
+    const vec3 up = vec3(0.0, 0.0, 1.0);
+    float upDot = dot(up, v);
+    vec3 hEnd = fog.classic[13].xyz - fog.classic[6].xyz;
+    vec3 mEnd = fog.classic[4].yzw - fog.classic[3].xyz;
+    vec3 acc = vec3(0.0);
+    for (int e = 0; e < count; e++) {
+        int b = e * 14;
+        float w = fog.classic[b + 12].w;
+        if (fog.classic[b].y < 0.0) { acc += surf * w; continue; } // a light without classic fog
+        float vis, hf;
+        if (fog.classic[b + 1].x == 0.0) {
+            float zs = fog.classic[b + 8].w;
+            vec3 p = upDot > 0.0 ? v - up * min(upDot, max(0.0, zs)) : v - up * min(max(upDot, -zs), 0.0);
+            float dd = length(p);
+            float x = max(dd - fog.classic[b].w - fog.classic[b].x, 0.0);
+            float eH = 1.0 / exp(x * fog.classic[b + 4].x);
+            float h = 1.0 - clamp((dot(fog.classic[b + 2].xyz, v) + fog.classic[b + 2].w) * fog.classic[b + 3].w, 0.0, 1.0);
+            hf = 1.0 - clamp(Poly(fog.classic[b + 9], h), 0.0, 1.0);
+            float eM = 1.0 / exp(x * fog.classic[b].z);
+            float legacy = min(mix(eM, eH, hf), clamp((1.0 - dd / fog.classic[b].y) * 1.428571, 0.0, 1.0));
+            float res = legacy;
+            if (fog.classic[b + 12].z < 1.0) {
+                vec4 r12 = fog.classic[b + 12];
+                float t = clamp((dd - r12.y) / (r12.x - r12.y), 0.0, 1.0);
+                float s = clamp(dd / r12.x, 0.0, 1.0);
+                float m1 = 1.0 - clamp(Poly(fog.classic[b + 10], t), 0.0, 1.0);
+                float m2 = 1.0 - clamp(Poly(fog.classic[b + 11], t), 0.0, 1.0);
+                float art = mix(m1, m2, hf);
+                float q = clamp(r12.y / r12.x, 0.0, 1.0) - 0.3;
+                float aq = mix(clamp(Poly(fog.classic[b + 10], q), 0.0, 1.0), clamp(Poly(fog.classic[b + 11], q), 0.0, 1.0), hf);
+                float k = clamp((s - q) * 3.333333, 0.0, 1.0);
+                float tail = clamp(1.0 - mix(aq, 1.0, k), 0.0, 1.0);
+                float art2 = min(mix(art, tail, k), art);
+                res = mix(art2, legacy, r12.z);
+            }
+            vis = res;
+        } else {
+            vis = min(pow(max((fog.classic[b + 1].y - d) * fog.classic[b + 1].z, 0.0), fog.classic[b + 1].w), 1.0);
+            hf = 0.0;
+        }
+        float t3 = clamp((d - fog.classic[b + 13].w) / fog.classic[b + 6].w, 0.0, 1.0);
+        vec3 hc = fog.classic[6].xyz + t3 * hEnd;
+        vec3 mc = fog.classic[3].xyz + t3 * t3 * t3 * mEnd;
+        vec3 fc = mix(mc, hc, hf);
+        float sunv = clamp(dot(n, fog.classic[b + 8].xyz) - fog.classic[b + 5].x, 0.0, 1.0);
+        if (sunv > 0.0) {
+            sunv /= 1.0 - fog.classic[b + 5].x;
+            fc += sunv * sunv * sunv * (fog.classic[5].yzw - fc) * fog.classic[b + 7].x;
+        }
+        acc += mix(fc, surf, vis) * w;
+    }
+    return acc;
+}
+
+vec3 Composite(vec3 sceneRGB, vec4 fogLT, Ray ray) {
     vec3 scene = c_vp.z > 2.5 ? vec3(0.0) : pow(sceneRGB, vec3(2.2)); // hdFogDebug 3: the fog alone
+    if (fog.flags.z != 0u && !ray.sky && c_vp.z < 2.5) scene = ClassicFog(scene, ray.dir * ray.dist); // RENDU1
     // HD: Forever draws in HDR and tone maps, so the haze around the sun rolls off in its own colour (orange, as
     // in the Forever capture: 247,209,151) instead of clipping to white. Same here: above 0.7 (linear) the
     // brightest channel is compressed smoothly toward 1 and the others scaled with it, which keeps the hue.
@@ -173,7 +410,7 @@ vec4 FogPixel(vec2 vpos, vec2 fullUV, vec2 uv, vec3 sceneRGB) {
         // hdFogDebug 1: distance in grey (black = near, white = far clip), sky in red
         return ray.sky ? vec4(1, 0, 0, 1) : vec4(saturate(ray.dist / c_cam.w).xxx, 1);
     }
-    return vec4(Composite(sceneRGB, Scatter(vpos, ray)), 1);
+    return vec4(Composite(sceneRGB, Scatter(vpos, ray), ray), 1);
 }
 
 // The pixel's place in the world viewport (outside 0..1: not the world).
@@ -182,6 +419,502 @@ vec2 ViewportUV(ivec2 pixel, out vec2 fullUV) {
     return (fullUV-fog.viewport.xy-fog.extra.xy*c_screen.xy)*fog.viewport.zw;
 }
 bool Outside(vec2 uv) {return any(lessThan(uv,vec2(0)))||any(greaterThan(uv,vec2(1)));}
+
+// ---------------------------------------------------------------------------------------------------------------
+// GRILLE1 (Claude 2026-12-01): For Ever's froxel fog, its passes read line by line in its shaders
+// (volumefogglobalfog -> volumefogtemporalblend -> volumefogcompute -> volumefogcomposite).
+// The grid: one cell per hdRenduFeCase screen pixels (For Ever's cb0[20]), N slices (64/96/128/192: its 4 qualities),
+// slice k at view depth far x ((k + j + 0.5) / N)^3, j = blue noise + frame x golden ratio.
+#define g_inv fog.grid[0].xy   // 1 / grid size (cb0[20].xy)
+#define g_size fog.grid[0].zw  // grid size (cb0[20].zw)
+#define g_far fog.grid[1].x    // cb0[18].x
+#define g_slices fog.grid[1].y // cb0[18].z
+#define g_golden fog.grid[1].z // frac(frame x 0.618034), worked out in double on the CPU
+#define g_history fog.grid[1].w // 1 = the previous frame's blended volume is valid
+// The view ray (z = 1) through a grid cell's centre, as volumefogglobalfog: ((xy + 0.5) x cb0[20].xy - 0.5), y up.
+vec3 GridRay(vec2 cell) {
+    vec2 uv=(cell+.5)*g_inv;
+    vec2 ndc=vec2(uv.x*2.-1.,1.-uv.y*2.);
+    return vec3((ndc.x-c_proj.z)/c_proj.x,(ndc.y-c_proj.w)/c_proj.y,1.);
+}
+// a raw (R32F) map read as the hardware LINEAR compare does (For Ever: sample_c with its comparison sampler s5):
+// the 4 texels around, each lit (1) when the point is not behind it, weighted bilinearly
+float RawCompare(sampler2D map,vec2 uv,float z) {
+    vec2 size=vec2(textureSize(map,0));
+    vec2 t=uv*size-.5;vec2 f=fract(t);ivec2 b=ivec2(floor(t));ivec2 hi=ivec2(size)-1;
+    float s00=z<=texelFetch(map,clamp(b,ivec2(0),hi),0).r?1.:0.;
+    float s10=z<=texelFetch(map,clamp(b+ivec2(1,0),ivec2(0),hi),0).r?1.:0.;
+    float s01=z<=texelFetch(map,clamp(b+ivec2(0,1),ivec2(0),hi),0).r?1.:0.;
+    float s11=z<=texelFetch(map,clamp(b+ivec2(1,1),ivec2(0),hi),0).r?1.:0.;
+    return mix(mix(s00,s10,f.x),mix(s01,s11,f.x),f.y);
+}
+// cascade c of the 4 For Ever cascades (CSM1): map 0 = the first cascade, 1..3 the three others
+float CascadeSample(int c,vec3 p) {
+    vec2 uv=p.xy*.5+.5;float z=clamp(p.z,0.,1.);
+    if(c_shadow.y>.5) {
+        if(c==0) return textureLod(Compare3,vec3(uv,z),0);
+        if(c==1) return textureLod(Compare0,vec3(uv,z),0);
+        if(c==2) return textureLod(Compare1,vec3(uv,z),0);
+        return textureLod(Compare2,vec3(uv,z),0);
+    }
+    if(c==0) return RawCompare(Raw3,uv,z);
+    if(c==1) return RawCompare(Raw0,uv,z);
+    if(c==2) return RawCompare(Raw1,uv,z);
+    return RawCompare(Raw2,uv,z);
+}
+// volumefogglobalfog's sun term at a view-space point (z = view depth). fog.grid[2].w = the 4 cascades (CSM1) are in;
+// fog.grid[8] = their split depths; fog.grid[9..20] = their 4 matrices (view -> map), 3 rows each.
+// For Ever: cascade = number of splits passed (at most the last); the last cascade fades to lit over its last
+// tenth (borders of the map and of its depth range); S = mix(1, compare, fade) x sun strength (cb2[142].x).
+// GRILLE2: its per-cascade depth offset icb[c] / (2 x cb2[6c+5].y), icb = -0.05 / -0.3 / -0.4 / -1, added to the map depth
+// before the compare and the fade. Read as yards toward the sun (cb2[6c+5].y = half the cascade's depth range), so here
+// icb[c] / our maps' depth range: fog.grid[21][c], worked out on the CPU.
+// PAGES1: volumefogglobalfog's far shadow, line for line. fog.grid[22..24] = view -> page space (its cb2[131..134]),
+// fog.grid[25] = (level-0 depth, levels, table size, page size) (its cb2[135].x, cb2[136].x, cb2[135].w, cb2[135].z),
+// fog.grid[26].xy = the atlas size (cb2[135].y). The level comes from the view depth; from it up, the first resident
+// page is read (one compare); none resident = lit.
+float PageShadow(vec3 p,float strength) {
+    float base=fog.grid[25].x;uint levels=uint(fog.grid[25].y+.5);
+    float table=fog.grid[25].z,pageSize=fog.grid[25].w;
+    float lf=log2(max(p.z/(base*.25),1.));
+    uint level=uint(lf);
+    if(level>=levels) return strength;
+    vec4 q4=vec4(p,1.);
+    vec3 pp=vec3(dot(fog.grid[22],q4),dot(fog.grid[23],q4),dot(fog.grid[24],q4));
+    float blend=level+1u<levels?clamp((lf-float(level)-.7)*3.333333,0.,1.):0.;
+    float sum=0.,count=0.;
+    for(uint l=level;l<levels;++l) {
+        float scale=float(1u<<l);
+        vec2 q=fract(pp.xy/scale*.5+.5)*table;
+        uint entry=texelFetch(PageTable,ivec3(uvec2(q),l),0).r;
+        if((entry&4u)!=0u&&(entry&2u)!=0u) {
+            float b=(l==level&&blend>0.)?blend*scale+scale:scale;
+            vec2 page=vec2(float((entry>>11)&127u),float((entry>>4)&127u));
+            vec2 inside=clamp(fract(q)*pageSize,vec2(.5),vec2(pageSize-.5));
+            vec2 uv=(page*pageSize+inside)/fog.grid[26].xy;
+            float ref=clamp(pp.z*.5+.5-b*1e-6,0.,1.);
+            sum+=RawCompare(PageAtlas,uv,ref);count+=1.;
+            break;
+        }
+    }
+    return (count>0.?sum/count:1.)*strength;
+}
+float GridSun(vec3 p) {
+    if(c_shadow.x<.5) return 1.; // no maps: For Ever's cb2[142].y = 0
+    float strength=c_shadow.z;
+    if(strength<=0.) return 0.;
+    float S;
+    if(fog.grid[2].w>.5) {
+        int c=0;
+        for(int i=0;i<4;++i) if(fog.grid[8][i]<p.z) c++;
+        c=min(c,3);
+        vec4 q=vec4(p,1);int b=9+c*3;
+        vec3 m=vec3(dot(q,fog.grid[b]),dot(q,fog.grid[b+1]),dot(q,fog.grid[b+2]));
+        m.z+=fog.grid[21][c];
+        float s=CascadeSample(c,m);
+        float fade=1.;
+        if(c==3) {
+            vec2 uv=m.xy*.5+.5;
+            vec4 edge=vec4(clamp(uv,0.,1.),clamp(vec2(1.)-uv,0.,1.));
+            fade=min(min(min(edge.x,edge.y),min(edge.z,edge.w))*10.,1.);
+            fade=min(fade,clamp(min(1.-m.z,m.z)*10.,0.,1.));
+        }
+        S=mix(1.,s,fade);
+    } else S=SunVisible(p); // CSM1 off: the 3 bands around the player, as before
+    S*=strength;
+    if(S>0.&&fog.grid[26].z>.5) S*=PageShadow(p,strength); // PAGES1: For Ever's cb2[142].z
+    return S;
+}
+#if FOG_PASS == 5
+// BANC3 (Claude 2026-12-04): the Lumenveil banks (lakes, sea, damp ground) in For Ever's grid. Same formulas as the
+// Lumenveil march (Fog1Memory0: DriftNoise, PlaceBank, BankDensity, BankLight, StepScales, AccumulateLayer), read at
+// the cell's world point instead of along each pixel's ray: no low resolution, no blur, no own temporal pass, and
+// nothing that depends on where the camera looks (the march's horizon levelling, sky thinning, far clip cap and
+// per-column sky colour are gone). The sun is the grid's own (For Ever's cascades and pages).
+// fog.bank: 0..23 the 4 layers (6 rows each, Lumenveil's layer registers), 24..28 drift (coarse, fine, scale, mist,
+// detail), 29 haze from the sky, 30 floor (uv at camera, uv per yard, known), 31 shape, 32..34 land/lake/sea shapes,
+// 35 shade, 36 misc (ref z, strength, valleys, shade noise), 37 noise (erosion, ceiling per yard, strength, ground),
+// 38 march (y: distance curve per yard), 39 light direction (world) + above horizon, 40 (on, bank light, 0, 0).
+#define bDriftCoarse fog.bank[24]
+#define bDriftFine fog.bank[25]
+#define bDriftScale fog.bank[26]
+#define bMist fog.bank[27]
+#define bDriftDetail fog.bank[28]
+#define bHaze fog.bank[29]
+#define bFloor fog.bank[30]
+#define bShape fog.bank[31]
+#define bShade fog.bank[35]
+#define bMisc fog.bank[36]
+#define bNoise fog.bank[37]
+#define bMarch fog.bank[38]
+#define bLight fog.bank[39]
+#define bCtl fog.bank[40]
+vec2 BankDrift(vec3 o,float lod) {
+    vec4 patches=textureLod(BankNoise,o*bDriftScale.xxy+bDriftCoarse.xyz,lod);
+    vec3 fine=o*bDriftScale.zzw+bDriftFine.xyz;
+    fine.xy+=patches.ba*bDriftDetail.y;
+    float wisps=textureLod(BankNoise,fine,lod+bDriftFine.w).g;
+    return vec2(mix(patches.r,wisps,bDriftDetail.z),patches.r+(wisps-.5)*bNoise.x);
+}
+struct BankPlace {float floorRef,top,gain,gate,shift;vec4 shape;float known,ground;};
+BankPlace PlaceBank(vec2 uv) {
+    vec4 floors=textureLod(BankFloor,uv,0.);
+    vec2 fc=abs(uv-.5);
+    float known=bFloor.w*saturate((.5-max(fc.x,fc.y))*16.); // kBankEdgeFadePerUv
+    float lake=floors.b*known,sea=floors.a*known,land=saturate(1.-lake-sea);
+    float depth=(floors.g-floors.r)*known;
+    float relief=clamp(depth/40.,-1.,1.); // kBankPoolRange
+    float pool=1.+bShape.z*relief;
+    BankPlace b;
+    b.floorRef=mix(bMisc.x,floors.r,known)+bShape.w*max(depth,0.);
+    b.shape=fog.bank[32]*land+fog.bank[33]*lake+fog.bank[34]*sea;
+    b.top=b.shape.z*max(pool,.25); // kBankMinTopShare
+    b.gain=max(pool,0.)*b.shape.w;
+    b.gate=mix(1.,max(saturate(2.*relief),1.-land),bMisc.z);
+    b.shift=bMisc.x-b.floorRef;
+    b.known=known;b.ground=floors.r;
+    return b;
+}
+float BankRise(float h,BankPlace b) {return saturate((h-b.floorRef)/b.top);}
+float BankCloud(float n,float rise,BankPlace b) {return saturate((n-b.shape.x-bShape.y*rise)*bShape.x)*b.shape.y*(1.-rise*rise);}
+float PhaseHGb(float g,float c) {float k=(1.-g)/sqrt(max(1.+g*g-2.*g*c,1e-6));return k*k*k;}
+// one cell: o = world offset from the camera, h = world height, d = distance, d0 = the cell's start along the ray,
+// thick = its length along the ray, sun = the sun reaching the point (0..1). Returns (colour x density, density).
+vec4 BankCell(vec3 o,float h,float d,float d0,float thick,float sun) {
+    BankPlace b=PlaceBank(bFloor.xy+o.xy*bFloor.z);
+    float rise=BankRise(h,b);
+    // above the bank top nothing is left where the banks replace the plain drift (For Ever exact: every layer fully
+    // banked, banks everywhere): the noise is not read (same result)
+    if(rise>=1.&&b.gate>=1.) return vec4(0.);
+    float lod=log2(max(thick*bDriftDetail.x,1e-8)); // DriftLod(step length)
+    float far=saturate((lod-2.5)*.5); // kBankFarLodFrom, kBankFarLodPerLevel
+    vec2 noise=BankDrift(o,lod);
+    float plain=max(noise.x*bDriftCoarse.w+bDriftDetail.w,0.);
+    float bank=mix(plain,mix(BankCloud(noise.y,rise,b),1.-rise*rise,far)*b.gain,b.gate);
+    float shift=b.shift*b.gate;
+    float light=1.;
+    if(bShade.w>0.&&bank>0.) {
+        vec3 coarse=(o+bShade.xyz)*bDriftScale.xxy+bDriftCoarse.xyz;
+        float n=.5+(textureLod(BankNoise,coarse,lod+1.).r-.5)*bMisc.w;
+        light=mix(1.,exp(-bShade.w*BankCloud(n,BankRise(h+bShade.z,b),b)*b.gain),b.gate);
+    }
+    float ceiling=1.;
+    if(bNoise.z>0.) ceiling=1.-bNoise.z*saturate((h-mix(bNoise.w,b.ground,b.known))*bNoise.y-2.); // kCeilingTopInFades
+    float mist=1.+bMist.z*saturate(exp((bMist.x-(h+bMisc.y*shift))*bMist.y))*saturate(1.-d*bMist.w);
+    plain*=mist;bank*=mist;
+    float cosL=dot(normalize(o),bLight.xyz);
+    vec3 rad=vec3(0.);float od=0.;
+    for(int i=0;i<4;++i) {
+        vec4 r0=fog.bank[i*6],r1=fog.bank[i*6+1],r2=fog.bank[i*6+2],r3=fog.bank[i*6+3],r4=fog.bank[i*6+4],r5=fog.bank[i*6+5];
+        if(r0.y<=0.) continue;
+        float share=abs(r5.w);
+        float cov=saturate((d-r0.x)/max(thick,1e-3))*saturate((r5.z-d0)/max(thick,1e-3));
+        if(cov<=0.) continue;
+        float curve=1.+r1.w*pow(saturate((d-r0.x)*bMarch.y)+1e-6,r2.w);
+        float hs=h+max(r5.w,0.)*shift;
+        float profile=saturate(exp((r3.x-hs)*r3.y))*saturate(exp((hs-r3.z)*r3.w));
+        float direct=mix(1.,sun,r5.x)*mix(1.,light,share);
+        float shadowDen=mix(1.,mix(r4.w,1.,sun),r5.x);
+        float den=r0.y*thick*cov*curve*profile*shadowDen*mix(plain,bank,share)*ceiling;
+        if(den<=0.) continue;
+        vec3 own=mix(r1.rgb,mix(r4.rgb,r1.rgb,sun),r5.x);
+        vec3 emissive=mix(own,bHaze.rgb,bHaze.w);
+        float phase=mix(PhaseHGb(r0.z,cosL),1.,r0.w);
+        rad+=(r2.rgb*(direct*phase)+emissive)*den;od+=den;
+    }
+    return vec4(rad*bCtl.y,od); // bCtl.y: the zone's bank light (menu /ombre), the opacity unchanged
+}
+// CASES1 (Claude 2026-12-05, hdRenduFeCasesCachees = fog.grid[34].x): pass 11 left in ScatterA the
+// farthest view depth seen by each column's pixels. A cell farther than every pixel of its column and of the 2
+// columns around (the apply's bilinear read, then the temporal pass's neighbours of that cell) by more than 3 slices
+// (the apply's read of the next slice, then 2 x the temporal pass's next slice) is read by no pixel this frame.
+shared float sTile[144];
+// volumefogglobalfog: one cell, one slice; 3 layers; writes (sum of colour x density, sum of density).
+void main() {
+    ivec3 id=ivec3(gl_GlobalInvocationID);
+    float limit=1e9; // the last slice a pixel may read
+    if(fog.grid[34].x>.5) {
+        ivec2 origin=ivec2(gl_WorkGroupID.xy)*8-2;
+        ivec2 hi=min(ivec2(g_size),imageSize(ScatterA))-1;
+        for(uint t=gl_LocalInvocationIndex;t<144u;t+=64u)
+            sTile[t]=imageLoad(ScatterA,clamp(origin+ivec2(int(t%12u),int(t/12u)),ivec2(0),hi)).x;
+        barrier();
+        ivec2 l=ivec2(gl_LocalInvocationID.xy);
+        float m=0.;
+        for(int y=0;y<5;++y) for(int x=0;x<5;++x) m=max(m,sTile[(l.y+y)*12+l.x+x]);
+        limit=pow(clamp(m/g_far,0.,1.),1./3.)*g_slices+3.;
+    }
+    if(any(greaterThanEqual(id.xy,ivec2(g_size)))) return;
+    if(float(id.z)>limit) {imageStore(Inj,id,vec4(0.));return;} // the whole cell (For Ever's layers and the banks)
+    float noise=texelFetch(BlueNoise,(id.xy+5)&127,0).r;
+    float a=fract(noise+g_golden)-.5+float(id.z);
+    float N=g_slices,far=g_far;
+    float um=(a+.5)/N;float vz=um*um*um*far;
+    vec3 v=GridRay(vec2(id.xy));
+    float rayLen=length(v); // 1 / normalize(ray).z
+    float u1=(a+1.)/N,u0=max(a,0.)/N;
+    float thick=max((u1*u1*u1*far-u0*u0*u0*far)*rayLen,0.);
+    vec3 p=v*vz;
+    vec3 w=v.x*c_rot0.xyz+v.y*c_rot1.xyz+v.z*c_rot2.xyz;
+    float h=c_cam.z+w.z*vz; // world height (For Ever: dot(cb0[6], pos))
+    float S=-1.; // the sun term, worked out once when a shadowed layer needs it (For Ever computes it first)
+    float cosSun=dot(normalize(w),c_sun.xyz);
+    float d=vz*rayLen; // distance along the ray
+    vec4 acc=vec4(0.);
+    vec3 world=c_cam.xyz+w*vz; // BRUIT1: the cell's world point (For Ever: dp4 cb0[4..6])
+    for(int i=0;i<3;i++) {
+        int b=9+i*5;
+        float layerDen=fog.r[b].w;
+        if(layerDen<=0.) continue;
+        float x=d-fog.r[b+2].x;
+        float cov=clamp(x/max(thick,1e-30),0.,1.);
+        if(cov<=0.) continue;
+        float den=cov*thick*layerDen*(1.+fog.r[b+2].y*pow(clamp(max(x,0.)/far,0.,1.),fog.r[b+2].z));
+        // G9: the height fades with For Ever's signs: bit 64 min(exp(+rate (h - H)), 1), bit 128 min(exp(-rate (h - H)), 1);
+        // a rate of 0 (fade off) gives exp(0) = 1
+        den*=min(exp(fog.r[b+3].x*(h-fog.r[b+3].y)),1.)*min(exp(-fog.r[b+3].z*(h-fog.r[b+3].w)),1.);
+        float s=1.;
+        if(fog.r[b+2].w>0.) { // bit 2: the sun shadow
+            if(S<0.) S=GridSun(p);
+            s=S;
+            den*=mix(fog.r[b+4].w,1.,s);
+        }
+        if(den<=0.) continue;
+        vec3 own=mix(fog.r[b+4].rgb,fog.r[b].rgb,s);
+        FogNoiseLayer(i,world,den,own); // BRUIT1
+        vec3 col=own+fog.r[b+1].rgb*PhaseFe(cosSun,fog.r[b+1].w)*s; // PHASE1
+        acc+=vec4(col*den,den);
+    }
+    if(bCtl.x>.5) { // BANC3: the banks, same cell, same jittered point, same sun
+        float sun=bLight.w;
+        if(sun>0.) {if(S<0.) S=GridSun(p);sun*=min(S,1.);}
+        acc+=BankCell(w*vz,h,d,u0*u0*u0*far*rayLen,thick,sun);
+    }
+    // LAMPES1: For Ever's volumefoglightscatter, after the layers (and the banks): each lamp of the cell's cluster adds
+    // colour x (1 - saturate(distance / reach))^2 x phase((1 - g) / sqrt(1 + g^2 - 2 g cos))^3 x strength, the whole
+    // times the cell's own density (its .w); cos = between the view ray and the way to the lamp. No shadow (as For Ever).
+    // fog.grid[35] = (on, g, strength, clusters across), fog.grid[36].x = clusters down.
+    if(fog.grid[35].x>.5&&acc.w>0.) {
+        uint cx=uint(fog.grid[35].w),cy=uint(fog.grid[36].x);
+        uint base=(((uint(id.z)>>3)*cy+(uint(id.y)>>4))*cx+(uint(id.x)>>4))*33u;
+        uint n=min(lampClusters[base],32u);
+        vec3 q=w*vz,ray=normalize(w),lamp=vec3(0.);
+        float g=fog.grid[35].y;
+        for(uint k=0u;k<n;++k) {
+            uint li=lampClusters[base+1u+k]*2u;
+            vec4 sphere=fogLamps[li];
+            vec3 to=sphere.xyz-q;
+            float dist=length(to);
+            float fall=1.-saturate(dist/sphere.w);
+            if(fall<=0.) continue;
+            lamp+=fogLamps[li+1u].rgb*(fall*fall)*PhaseHGb(g,dot(to/max(dist,1e-4),ray));
+        }
+        acc.rgb+=lamp*(fog.grid[35].z*acc.w);
+    }
+    imageStore(Inj,id,acc);
+}
+#elif FOG_PASS == 6
+// volumefogtemporalblend (its 9-read variant), GRILLE2: after the sum (For Ever's order, see pass 7): the cell's centre
+// is placed in the previous frame's grid; the previous final value there, held between the min and max of 8 diagonal
+// neighbours of this frame's summed grid, takes 95 %.
+void main() {
+    ivec3 id=ivec3(gl_GlobalInvocationID);
+    if(any(greaterThanEqual(id.xy,ivec2(g_size)))) return;
+    vec4 cur=texelFetch(InjTex,id,0);
+    vec4 result=cur;
+    vec3 f=vec3(id);
+    float N=g_slices,far=g_far;
+    float um=(f.z+.5)/N;float vz=um*um*um*far;
+    vec3 v=GridRay(f.xy)*vz;
+    vec3 world=v.x*c_rot0.xyz+v.y*c_rot1.xyz+v.z*c_rot2.xyz+fog.grid[2].xyz;
+    vec4 q4=vec4(world,1.);
+    vec3 q=vec3(dot(fog.grid[3],q4),dot(fog.grid[4],q4),dot(fog.grid[5],q4)); // previous view space
+    vec3 prev;
+    prev.z=pow(max(q.z,0.)/far,1./3.);
+    vec2 ndc=q.xy/q.z*fog.grid[6].xy+fog.grid[6].zw;
+    prev.xy=vec2(ndc.x*.5+.5,.5-ndc.y*.5);
+    bool outside=any(greaterThan(prev,vec3(1.)))||any(lessThan(prev,vec3(0.)))||g_history<.5;
+    if(!outside) {
+        vec3 size=vec3(textureSize(InjTex,0));
+        vec4 lo=vec4(9999.),hi=vec4(-9999.);
+        for(int k=0;k<8;++k) {
+            vec3 o=vec3((k&4)!=0?1.:-1.,(k&2)!=0?1.:-1.,(k&1)!=0?1.:-1.);
+            vec4 s=textureLod(InjTex,clamp((f+o)/size,0.,1.),0.);
+            lo=min(lo,s);hi=max(hi,s);
+        }
+        vec4 hist=textureLod(HistPrev,prev,0.);
+        result=min(hi,max(lo,hist))*.95+cur*.05;
+    }
+    imageStore(HistCur,id,result);
+}
+#elif FOG_PASS == 7
+// volumefogcompute (no history): front to back, each cell keeps the light and the opacity up to its slice's end.
+// GRILLE2: in place, as For Ever's odd variants (u0 read and written); its temporal blend then reads this sum (t1) and
+// the previous final volume (t2), the order its resources allow (its even variants blend the sum the same way, with
+// no reprojection).
+void main() {
+    ivec2 xy=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(xy,ivec2(g_size)))) return;
+    int n=int(g_slices+.5);
+    vec3 L=vec3(0.);float T=1.;
+    for(int z=0;z<n;++z) {
+        vec4 s=imageLoad(Inj,ivec3(xy,z));
+        if(s.w>0.) {
+            float e=exp(-s.w);
+            L+=s.rgb*((1.-e)/s.w)*T;
+            T*=e;
+        }
+        imageStore(Inj,ivec3(xy,z),vec4(L,1.-T));
+    }
+}
+#elif FOG_PASS == 8
+// volumefogcomposite: the pixel reads the integrated grid at its view depth, z = saturate(depth / far)^(1/3), trilinear.
+// The halos of Lumenveil read the same (light, transmittance) per pixel in ScatterB.
+void main() {
+    ivec2 pixel=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(pixel,imageSize(Frame)))) return;
+    vec2 fullUV;vec2 uv=ViewportUV(pixel,fullUV);
+    if(Outside(uv)) {imageStore(ScatterB,pixel,vec4(0,0,0,1));return;}
+    Ray ray=PixelRay(fullUV,uv);
+    vec4 fogLT=vec4(0.,0.,0.,1.);
+    if(!(ray.sky&&fog.flags.w!=0u)) { // CIEL1: the sky keeps its own colours
+        float zv=ray.sky?g_far:ray.zv;
+        vec4 g=textureLod(FinalTex,vec3(uv,pow(clamp(zv/g_far,0.,1.),1./3.)),0.);
+        fogLT=vec4(g.rgb,1.-g.a);
+    }
+    imageStore(ScatterB,pixel,fogLT);
+    vec4 old=imageLoad(Frame,pixel);
+    vec3 rgb=fog.flags.x!=0u?old.bgr:old.rgb;
+    vec3 result=Composite(rgb,fogLT,ray);
+    result=Trame(result,pixel); // TRAME1
+    if(fog.flags.x!=0u) result=result.bgr;
+    imageStore(Frame,pixel,vec4(result,old.a));
+}
+#elif FOG_PASS == 9
+// PAGES1: a page to draw starts empty (depth 1 = nothing between the sun and the far end). Job = z, fog.grid[27 + job]
+// = (page origin x, y in light space, page width in yards, atlas page index).
+void main() {
+    ivec3 id=ivec3(gl_GlobalInvocationID);
+    int size=int(fog.grid[25].w+.5);
+    if(id.x>=size||id.y>=size) return;
+    int index=int(fog.grid[27+id.z].w+.5),perRow=int(fog.grid[26].x+.5)/size;
+    imageStore(PageAtlasU,ivec2(index%perRow,index/perRow)*size+id.xy,uvec4(floatBitsToUint(1.)));
+}
+#elif FOG_PASS == 10
+// PAGES1: the terrain drawn into the pages (our part: For Ever draws its casters with its engine). Each invocation is
+// one cell (2 triangles) of one terrain tile; each texel centre of the page inside a triangle keeps the depth nearest
+// the sun. Light space: x = dot(world, fog.grid[31].xyz), y = dot(world, fog.grid[32].xyz), depth = dot(world,
+// fog.grid[33].xyz) - grid[33].w) / Rz x 0.5 + 0.5 (the page space of PageShadow, before the 1 / H0 of x and y).
+void Raster(vec3 a,vec3 b,vec3 c,ivec2 base,int size) {
+    vec2 lo=floor(min(a.xy,min(b.xy,c.xy))),hi=ceil(max(a.xy,max(b.xy,c.xy)));
+    ivec2 x0=ivec2(max(lo,vec2(0.))),x1=ivec2(min(hi,vec2(float(size))));
+    if(any(greaterThanEqual(x0,x1))) return;
+    float area=(b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x);
+    if(abs(area)<1e-12) return;
+    for(int y=x0.y;y<x1.y;++y) for(int x=x0.x;x<x1.x;++x) {
+        vec2 t=vec2(float(x)+.5,float(y)+.5);
+        float w0=((b.x-t.x)*(c.y-t.y)-(b.y-t.y)*(c.x-t.x))/area;
+        float w1=((c.x-t.x)*(a.y-t.y)-(c.y-t.y)*(a.x-t.x))/area;
+        float w2=1.-w0-w1;
+        if(w0<-1e-4||w1<-1e-4||w2<-1e-4) continue;
+        float d=clamp(w0*a.z+w1*b.z+w2*c.z,0.,1.);
+        imageAtomicMin(PageAtlasU,base+ivec2(x,y),floatBitsToUint(d));
+    }
+}
+void main() {
+    ivec3 id=ivec3(gl_GlobalInvocationID);
+    int jobs=int(fog.grid[26].w+.5);
+    int job=id.z%jobs,tile=id.z/jobs;
+    vec4 ta=tiles[tile*2],tb=tiles[tile*2+1];
+    int n=int(ta.z+.5);
+    if(id.x>=n-1||id.y>=n-1) return;
+    int size=int(fog.grid[25].w+.5);
+    vec4 J=fog.grid[27+job];
+    int index=int(J.w+.5),perRow=int(fog.grid[26].x+.5)/size;
+    ivec2 base=ivec2(index%perRow,index/perRow)*size;
+    vec3 P[4];
+    for(int k=0;k<4;++k) {
+        int r=id.y+(k>>1),c=id.x+(k&1);
+        vec2 xy=ta.xy+float(r)*tb.xy+float(c)*tb.zw;
+        vec3 w=vec3(xy,heights[int(ta.w+.5)+r*n+c]);
+        P[k]=vec3((vec2(dot(w,fog.grid[31].xyz),dot(w,fog.grid[32].xyz))-J.xy)/J.z*float(size),(dot(w,fog.grid[33].xyz)-fog.grid[33].w)/fog.grid[32].w*.5+.5);
+    }
+    Raster(P[0],P[2],P[3],base,size);
+    Raster(P[0],P[3],P[1],base,size);
+}
+#elif FOG_PASS == 11
+// CASES1 (Claude 2026-12-05): for each grid column, the farthest view depth the apply (pass 8) reads among
+// the pixels whose uv falls in it (one pixel of slack on each side), the sky = the far end; written to ScatterA.x
+// (unused by the grid), rounded up for its half-float.
+void main() {
+    ivec2 c=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(c,ivec2(g_size)))||any(greaterThanEqual(c,imageSize(ScatterA)))) return;
+    ivec2 fs=imageSize(Frame);
+    vec2 p0=(vec2(c)*g_inv/fog.viewport.zw+fog.viewport.xy)/c_screen.xy+fog.extra.xy-.5;
+    vec2 p1=(vec2(c+1)*g_inv/fog.viewport.zw+fog.viewport.xy)/c_screen.xy+fog.extra.xy-.5;
+    ivec2 a=clamp(ivec2(floor(min(p0,p1)))-1,ivec2(0),fs-1),b=clamp(ivec2(ceil(max(p0,p1)))+1,ivec2(0),fs-1);
+    float m=0.;
+    for(int y=a.y;y<=b.y;++y) for(int x=a.x;x<=b.x;++x) {
+        vec2 fullUV;vec2 uv=ViewportUV(ivec2(x,y),fullUV);
+        if(Outside(uv)) continue;
+        Ray ray=PixelRay(fullUV,uv);
+        m=max(m,ray.sky?g_far:ray.zv);
+    }
+    imageStore(ScatterA,c,vec4(m*1.002+1.,0.,0.,0.));
+}
+#elif FOG_PASS == 12
+// LAMPES2 (Claude 2026-12-07): For Ever's lamp clusters, built on the GPU (LAMPES1 built them on the CPU each frame:
+// +1.5 ms). One group per cluster (16 x 16 cells x 8 slices). A lamp goes in the cluster when its sphere (camera-relative
+// position, reach) may reach it: the box of the sphere in view space against the cluster's slices (view depth far x
+// (k / N)^3), then its projected box against the cluster's cells, one cell of margin. The same test and the same lamp
+// order as LAMPES1 (ascending index, at most 32): the same lists, the same image. grid[35].w / grid[36].xyz = clusters
+// across, down, the lamp count, clusters deep.
+shared uint s_hit[64];
+shared uint s_list[32];
+shared uint s_n;
+void main() {
+    uvec3 cl=gl_WorkGroupID;uint t=gl_LocalInvocationIndex;
+    uint cx=uint(fog.grid[35].w),cy=uint(fog.grid[36].x),count=uint(fog.grid[36].y);
+    float N=fog.grid[1].y,gw=g_size.x,gh=g_size.y;
+    float u0=min(float(cl.z*8u)/N,1.),u1=min(float(cl.z*8u+8u)/N,1.);
+    float zlo=u0*u0*u0*g_far,zhi=u1*u1*u1*g_far;
+    if(t==0u) s_n=0u;
+    barrier();
+    for(uint b=0u;b<count;b+=64u) {
+        uint i=b+t;bool hit=false;
+        if(i<count) {
+            vec4 L=fogLamps[i*2u];float R=L.w;
+            vec3 v=vec3(dot(L.xyz,c_rot0.xyz),dot(L.xyz,c_rot1.xyz),dot(L.xyz,c_rot2.xyz));
+            float lo=max(zlo,v.z-R),hi=min(zhi,v.z+R);
+            if(lo<=hi) {
+                hit=true;
+                if(lo>.1) {
+                    vec2 mn=vec2(1e30),mx=vec2(-1e30);
+                    for(int a=0;a<4;++a) {
+                        float zz=(a&1)==0?lo:hi,sx=(a&2)==0?-R:R;
+                        vec2 q=vec2(((v.x+sx)/zz*c_proj.x+c_proj.z)*.5+.5,.5-((v.y+sx)/zz*c_proj.y+c_proj.w)*.5);
+                        mn=min(mn,q);mx=max(mx,q);
+                    }
+                    if(mx.x<0.||mn.x>1.||mx.y<0.||mn.y>1.) hit=false;
+                    else {
+                        int x0=clamp(int(floor((mn.x*gw-1.)/16.)),0,int(cx)-1),x1=clamp(int(floor((mx.x*gw+1.)/16.)),0,int(cx)-1);
+                        int y0=clamp(int(floor((mn.y*gh-1.)/16.)),0,int(cy)-1),y1=clamp(int(floor((mx.y*gh+1.)/16.)),0,int(cy)-1);
+                        hit=int(cl.x)>=x0&&int(cl.x)<=x1&&int(cl.y)>=y0&&int(cl.y)<=y1;
+                    }
+                }
+            }
+        }
+        s_hit[t]=hit?1u:0u;
+        barrier();
+        if(t==0u) for(uint k=0u;k<64u&&s_n<32u;++k) if(s_hit[k]!=0u) {s_list[s_n]=b+k;++s_n;}
+        barrier();
+        if(s_n>=32u) break;
+    }
+    uint base=((cl.z*cy+cl.y)*cx+cl.x)*33u;
+    if(t==0u) lampClusters[base]=s_n;
+    if(t<s_n) lampClusters[base+1u+t]=s_list[t];
+}
+#endif
 
 #if FOG_PASS == 0
 void main() {
@@ -192,32 +925,74 @@ void main() {
     vec4 old=imageLoad(Frame,pixel);
     vec3 rgb=fog.flags.x!=0u?old.bgr:old.rgb;
     vec3 result=FogPixel(vec2(pixel)-fog.extra.xy,fullUV,uv,rgb).rgb;
+    result=Trame(result,pixel); // TRAME1
     if(fog.flags.x!=0u) result=result.bgr;
     imageStore(Frame,pixel,vec4(result,old.a));
 }
 #elif FOG_PASS == 1
 void main() {
-    ivec2 pixel=ivec2(gl_GlobalInvocationID.xy);
-    if(any(greaterThanEqual(pixel,imageSize(ScatterA)))) return;
+    ivec2 low=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(low,imageSize(ScatterA)))) return;
+    // FEFOG1: a reduced march takes the ray of the screen pixel in the middle of its block, its jitter from its own grid
+    int s=MarchScale();
+    ivec2 pixel=s>1?Rep(low,s):low;
     vec2 fullUV;vec2 uv=ViewportUV(pixel,fullUV);
+    vec2 vpos=s>1?vec2(low):vec2(pixel)-fog.extra.xy;
     // outside the world: no fog (the blurs never take it in, its depth is far from any world pixel's)
-    imageStore(ScatterA,pixel,Outside(uv)?vec4(0,0,0,1):Scatter(vec2(pixel)-fog.extra.xy,PixelRay(fullUV,uv)));
+    if(Outside(uv)) {imageStore(ScatterA,low,vec4(0,0,0,1));return;}
+    Ray ray=PixelRay(fullUV,uv);
+    gFastMode=Proof()&&s==1?1:-1;
+    vec4 v=Scatter(vpos,ray);
+    imageStore(ScatterA,low,v);
+    if(Proof()&&s==1) {
+        gFastMode=0;
+        if(any(notEqual(v,Scatter(Witness()?vpos+vec2(1,0):vpos,ray)))) imageStore(Frame,pixel,vec4(1,0,1,1));
+    }
 }
-#else
+#elif FOG_PASS <= 4
 // Depth-aware 9-tap Gaussian (sigma 2.5 pixels): a tap counts less the farther its view depth is from the centre's,
 // relative to that depth, so a tree in front of a lit fog shaft keeps its own fog and does not take the shaft's.
 const float kGauss[5] = float[5](1.0, 0.923116, 0.726149, 0.487752, 0.279543);
-float ViewDepth(ivec2 pixel) {
+float ViewDepthFull(ivec2 pixel) {
     vec2 fullUV;vec2 uv=ViewportUV(pixel,fullUV);
     return Outside(uv)?-1e6:PixelRay(fullUV,uv).zv;
 }
-vec4 Blur(ivec2 pixel, ivec2 step, ivec2 size) {
-    float zc=ViewDepth(pixel);
+// the view depth of a pixel of the scatter images (a reduced one stands for the middle of its block)
+float ViewDepth(ivec2 pixel) {int s=MarchScale();return ViewDepthFull(s>1?Rep(pixel,s):pixel);}
+// FEFOG1 (exact): the view depths this 8x8 group's blur reads, worked out once each: 16 along the blur (4 before,
+// 4 after), 8 across. Before: 9 per pixel (18 PixelRay per pixel for the two blurs). Every invocation of the group
+// takes part (barrier), so it is called before any early return.
+shared float sDepth[128];
+void FillDepths(ivec2 step, ivec2 size) {
+    ivec2 group=ivec2(gl_WorkGroupID.xy)*8,local=ivec2(gl_LocalInvocationID.xy),across=ivec2(1)-step;
+    int a=local.x*across.x+local.y*across.y,along=local.x*step.x+local.y*step.y;
+    for(int k=0;k<2;++k) {
+        int at=along+k*8;
+        sDepth[a*16+at]=ViewDepth(clamp(group+across*a+step*(at-4),ivec2(0),size-1));
+    }
+    barrier();
+}
+// a depth of the cache: tap is already clamped to the image and lies within 4 of a pixel of this group
+float CachedDepth(ivec2 tap, ivec2 step) {
+    ivec2 d=tap-ivec2(gl_WorkGroupID.xy)*8,across=ivec2(1)-step;
+    return sDepth[(d.x*across.x+d.y*across.y)*16+d.x*step.x+d.y*step.y+4];
+}
+float BlurDepth(ivec2 tap, ivec2 step, bool cached) {return cached?CachedDepth(tap,step):ViewDepth(tap);}
+vec4 Blur(ivec2 pixel, ivec2 step, ivec2 size, bool cached) {
+    float zc=BlurDepth(pixel,step,cached);
     float tolerance=.03*zc+.15;
+    // LIGNES1 test (hdRenduFeLignes bit 2): a surface seen at a grazing angle (a path ahead) changes depth from one
+    // pixel to the next, so the plain test refused its own neighbours and kept the jitter's diagonal lines. Allow
+    // the slope of the surface: the smaller one-sided step (at a true edge one side stays flat, so no bleeding).
+    float slope=0.0;
+    if((int(c_range.z+0.5)&2)!=0) {
+        float zp=BlurDepth(clamp(pixel+step,ivec2(0),size-1),step,cached),zm=BlurDepth(clamp(pixel-step,ivec2(0),size-1),step,cached);
+        slope=min(abs(zp-zc),abs(zc-zm));
+    }
     vec4 total=vec4(0);float weights=0;
     for(int i=-4;i<=4;++i) {
         ivec2 tap=clamp(pixel+step*i,ivec2(0),size-1);
-        float w=kGauss[abs(i)]*exp(-abs(ViewDepth(tap)-zc)/tolerance);
+        float w=kGauss[abs(i)]*exp(-abs(BlurDepth(tap,step,cached)-zc)/(tolerance+slope*float(abs(i))*1.5));
 #if FOG_PASS == 2
         total+=imageLoad(ScatterA,tap)*w;
 #else
@@ -231,20 +1006,71 @@ vec4 Blur(ivec2 pixel, ivec2 step, ivec2 size) {
 void main() {
     ivec2 pixel=ivec2(gl_GlobalInvocationID.xy);
     ivec2 size=imageSize(ScatterB);
+    bool cached=FastPath();
+    if(cached) FillDepths(ivec2(1,0),size);
     if(any(greaterThanEqual(pixel,size))) return;
-    imageStore(ScatterB,pixel,Blur(pixel,ivec2(1,0),size));
+    vec4 v=Blur(pixel,ivec2(1,0),size,cached);
+    imageStore(ScatterB,pixel,v);
+    if(Proof()&&MarchScale()==1&&any(notEqual(v,Blur(pixel,ivec2(1,0),size,false)))) imageStore(Frame,pixel,vec4(1,0,1,1));
+}
+#elif FOG_PASS == 4
+// FEFOG1: the reduced march's vertical blur, ScatterB -> ScatterA, at the reduced size (at full size it is in pass 3)
+void main() {
+    ivec2 pixel=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size=imageSize(ScatterA);
+    bool cached=FastPath();
+    if(cached) FillDepths(ivec2(0,1),size);
+    if(any(greaterThanEqual(pixel,size))) return;
+    imageStore(ScatterA,pixel,Blur(pixel,ivec2(0,1),size,cached));
 }
 #else
+// FEFOG1: a reduced march brought up to the screen: the 4 nearest reduced pixels, bilinear, each counting less the
+// farther its view depth is from this pixel's (same test as the blurs). ARBRES1 (Claude 2026-11-30): when none of
+// the 4 lies on this pixel's surface (a thin leaf whose reduced pixels all hit the sky or the ground behind), miss
+// is set and the caller marches this pixel itself: before, it took the far pixel's fog (leaves looked see-through).
+vec4 Upsample(ivec2 pixel, int s, out bool miss) {
+    ivec2 lsize=imageSize(ScatterA);
+    float zc=ViewDepthFull(pixel);
+    float tolerance=.03*zc+.15;
+    vec2 lp=(vec2(pixel)-float(s/2))/float(s);
+    ivec2 b=ivec2(floor(lp));vec2 f=lp-vec2(b);
+    vec4 total=vec4(0),closest=vec4(0,0,0,1);float weights=0,best=3e38;
+    for(int j=0;j<2;++j) for(int i=0;i<2;++i) {
+        ivec2 tap=clamp(b+ivec2(i,j),ivec2(0),lsize-1);
+        vec4 v=imageLoad(ScatterA,tap);
+        float dz=abs(ViewDepth(tap)-zc);
+        float w=(i==1?f.x:1.0-f.x)*(j==1?f.y:1.0-f.y)*exp(-dz/tolerance);
+        total+=v*w;weights+=w;
+        if(dz<best) {best=dz;closest=v;}
+    }
+    miss=best>2.0*tolerance;
+    return weights>1e-4?total/weights:closest;
+}
 void main() {
     ivec2 pixel=ivec2(gl_GlobalInvocationID.xy);
     ivec2 size=imageSize(Frame);
+    int s=MarchScale();
+    bool cached=s==1&&FastPath();
+    if(cached) FillDepths(ivec2(0,1),size);
     if(any(greaterThanEqual(pixel,size))) return;
     vec2 fullUV;vec2 uv=ViewportUV(pixel,fullUV);
     if(Outside(uv)) return;
-    vec4 fogLT=Blur(pixel,ivec2(0,1),size);
+    vec4 fogLT;
+    if(s>1) {
+        bool miss;fogLT=Upsample(pixel,s,miss);
+        if(miss) fogLT=Scatter(vec2(pixel)-fog.extra.xy,PixelRay(fullUV,uv)); // ARBRES1: this pixel's own march
+    } else fogLT=Blur(pixel,ivec2(0,1),size,cached);
     vec4 old=imageLoad(Frame,pixel);
+    if(Proof()&&s==1) {
+        bool differ=all(equal(old.rgb,vec3(1,0,1)))||any(notEqual(fogLT,Blur(pixel,ivec2(0,1),size,false)));
+        imageStore(Frame,pixel,differ?vec4(1,0,1,old.a):vec4(0,1,0,old.a));
+        return;
+    }
     vec3 rgb=fog.flags.x!=0u?old.bgr:old.rgb;
-    vec3 result=Composite(rgb,fogLT);
+    Ray ray;ray.sky=true;ray.dist=0;ray.dir=vec3(0,0,1);
+    if(fog.flags.z!=0u) ray=PixelRay(fullUV,uv); // RENDU1: the classic fog needs the surface's distance
+    vec3 result=Composite(rgb,fogLT,ray);
+    result=Trame(result,pixel); // TRAME1
     if(fog.flags.x!=0u) result=result.bgr;
     imageStore(Frame,pixel,vec4(result,old.a));
 }

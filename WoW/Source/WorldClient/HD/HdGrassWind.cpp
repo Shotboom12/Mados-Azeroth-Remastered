@@ -214,6 +214,29 @@ void HD::GrassWindPrepare() {
     s_on = (strength > 0.0f || s_push > 0.0f) ? 1.0f : 0.0f;
 }
 
+bool HD::GrassWindMotion(GrassWindMotionState* out) {
+    if (!out || !s_lastTick) return false;
+    out->phase1 = s_phase1;
+    out->phase2 = s_phase2;
+    for (int i = 0; i < 2; i++) {
+        out->dir1[i] = s_dir1[i];
+        out->dir2[i] = s_dir2[i];
+        out->amp1[i] = s_amp1[i];
+        out->amp2[i] = s_amp2[i];
+    }
+    out->push = s_push;
+    out->on = s_on;
+    out->radius = s_radiusValue;
+    out->havePlayer = s_havePlayer;
+    out->player[0] = s_player.x;
+    out->player[1] = s_player.y;
+    out->player[2] = s_player.z;
+    out->view[0] = CWorldScene::s_activeWorldView.x;
+    out->view[1] = CWorldScene::s_activeWorldView.y;
+    out->view[2] = CWorldScene::s_activeWorldView.z;
+    return true;
+}
+
 void HD::GrassWindConstants(float chunkOffsetX, float chunkOffsetY, float chunkOffsetZ, float* out) {
     // the chunk's corner in world coordinates (the blade positions are relative to it)
     double ox = static_cast<double>(chunkOffsetX) + CWorldScene::s_activeWorldView.x;

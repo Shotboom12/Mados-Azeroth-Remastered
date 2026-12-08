@@ -22,6 +22,8 @@ namespace HD {
     // shadow maps always use the real sun height with the real-sun cache.
     // hdShadowTexelSnap: 1 = shadow band centres on the shadow map texel grid (no swimming edges), 0 = original.
     bool ShadowTexelSnap();
+    // hdOmbre160Fine (Claude FIN160): 1 = the 160 yd shadow map at twice the size (no wave ring near 40 yd), 0 = original size.
+    bool ShadowBand1Fine();
     // hdShadowCasterFade: 1 = shadow casters no longer cut at the fade distance inside the near bands (no blinking
     // shadows of bushes and trees as the player moves), 0 = original.
     bool ShadowCasterFade();

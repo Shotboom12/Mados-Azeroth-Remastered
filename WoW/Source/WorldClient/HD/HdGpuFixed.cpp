@@ -201,6 +201,13 @@ namespace
     std::vector<uint8_t>  s_ok;        // by index: 1 = the GPU has it this frame
     std::vector<uint32_t> s_links;     // the links table (chunk slots)
     std::vector<long>     s_slotFull;  // a chunk whose whole list is walked this frame (one of its doodads is back on the CPU)
+    // Claude FUITE1 (25 nov) : la derniere requete du soleil qui a touche chaque slot (NoteChunk / NoteGroup). Un objet dont
+    // aucun slot n'a ete touche depuis kIdleQueries sort du registre (comme un objet change) : le balayage de chaque image et
+    // le tri de la carte ne portent plus sur les objets des lieux quittes mais encore charges. Il revient par Take s'il se rapproche.
+    std::vector<uint32_t> s_slotSeen;
+    constexpr uint32_t    kIdleQueries = 600;
+    uint64_t              s_idleOut = 0;   // journal : objets sortis ainsi
+    uint64_t              s_animOut = 0, s_groupOut = 0;   // journal : fiches animees et groupes de batiments oublies
     uint32_t s_animObjects = 0, s_animTable = 0, s_animFrameWords = 0;
     uint32_t s_animBase = 0;           // the frame words' place in s_bits
     struct Walk
@@ -239,7 +246,8 @@ namespace
     uint32_t           s_meshGeneration = 1;   // Claude B2
     std::vector<uint16_t> s_chunkSlot;  // [row * 1024 + col]: slot + 1 of the chunks the registry's doodads link to
     std::unordered_map<uint64_t, uint16_t> s_groupSlot;   // the building groups': slot + 1
-    std::unordered_map<const void*, uint8_t> s_groupKind; // 1 exterior, 2 interior (seen by NoteGroup)
+    struct GroupKind { uint8_t kind; uint32_t seen; };   // Claude FUITE1 : seen = derniere requete qui l'a parcouru
+    std::unordered_map<const void*, GroupKind> s_groupKind; // 1 exterior, 2 interior (seen by NoteGroup)
     bool s_groupKindChanged = false;    // a slotted group turned out interior (an address reused): the registry is emptied
     std::vector<uint64_t> s_slotKeys;   // the keys with a slot
     std::vector<Group> s_groups;
@@ -333,6 +341,7 @@ namespace
         s_animOf.clear();
         s_sweep.clear();
         s_ok.clear();
+        s_slotSeen.clear();
         s_links.clear();
         s_walk.clear();
         ++s_walkGen;
@@ -526,7 +535,7 @@ namespace
             if (!(ref->m_type & 0x10)) { takeCpu(27); return; }
             const auto kind = s_groupKind.find(ref);
             if (kind == s_groupKind.end()) { Refuse(d, 21); return; }   // not walked yet: asked again later
-            if (kind->second != 1) { takeCpu(22); return; }             // indoor building: other tests
+            if (kind->second.kind != 1) { takeCpu(22); return; }             // indoor building: other tests
             r.chunkKey.push_back(reinterpret_cast<uintptr_t>(ref) | kGroupTag);
         }
         if (r.chunkKey.empty()) { takeCpu(13); return; }
@@ -534,8 +543,9 @@ namespace
         uint8_t textured[kMaxItems];
         CTexture* textures[kMaxItems];
         uint32_t count = 0;
-        bool fixedOk = model->HdGpuFixedBatches(batches, textured, textures, influences, kMaxItems, count);
+        // Claude RIGIDE1: the fixed form gives each batch's bone count (several rigid bones: the same world * view rows).
         std::fill(std::begin(bones), std::end(bones), uint16_t(1));
+        bool fixedOk = model->HdGpuFixedBatches(batches, textured, textures, influences, kMaxItems, count, nullptr, bones);
         r.anim = kNoAnim;
         if (!fixedOk && s_b4 && model->m_shared && model->m_shared->m_billboardBoneCount)
         {
@@ -584,6 +594,35 @@ namespace
             kept.push_back(std::move(r));
         }
         s_reg.swap(kept);
+        // Claude FUITE1 : les fiches animees sans objet vivant sortent (sinon le plafond de 4096 finit par refuser les nouvelles).
+        if (!s_anim.empty())
+        {
+            std::vector<uint32_t> remap(s_anim.size(), kNoAnim);
+            for (const Reg& r : s_reg) if (r.anim != kNoAnim && r.anim < remap.size()) remap[r.anim] = 0;
+            uint32_t used = 0;
+            for (uint32_t& m : remap) if (m != kNoAnim) m = used++;
+            if (used < s_anim.size())
+            {
+                std::vector<AnimRec> anim;
+                anim.reserve(used);
+                s_animOf.clear();
+                for (size_t a = 0; a < s_anim.size(); ++a)
+                {
+                    if (remap[a] == kNoAnim) continue;
+                    uint64_t h = 1469598103934665603ull;
+                    for (uint32_t w : s_anim[a].words) h = (h ^ w) * 1099511628211ull;
+                    s_animOf.emplace(h, remap[a]);
+                    anim.push_back(std::move(s_anim[a]));
+                }
+                s_anim.swap(anim);
+                for (Reg& r : s_reg) if (r.anim != kNoAnim) r.anim = remap[r.anim];
+                s_animOut += remap.size() - used;
+            }
+        }
+        // Claude FUITE1 : la date de chaque cle survit a la renumerotation des slots.
+        std::unordered_map<uint64_t, uint32_t> seenOf;
+        seenOf.reserve(s_slotKeys.size());
+        for (size_t k = 0; k < s_slotKeys.size() && k < s_slotSeen.size(); ++k) seenOf.emplace(s_slotKeys[k], s_slotSeen[k]);
         ClearSlots();
         if (s_chunkSlot.empty()) s_chunkSlot.assign(size_t(kGrid) * kGrid, 0);
         s_liveMeshBytes = 0;
@@ -607,6 +646,12 @@ namespace
         {
             ClearAll(false);
             return;
+        }
+        s_slotSeen.assign(s_slotKeys.size(), s_queryNo);   // un slot nouveau : vu maintenant (il vient d'etre parcouru)
+        for (size_t k = 0; k < s_slotKeys.size(); ++k)
+        {
+            const auto it = seenOf.find(s_slotKeys[k]);
+            if (it != seenOf.end()) s_slotSeen[k] = it->second;
         }
 
         // Commands: one per (textured, influences, bones, texture, mesh, record, batch), in that order; their entries in registry order.
@@ -858,8 +903,10 @@ namespace HD::GpuFixed
                              s_tableObjects, s_tableCommands, cpuLive, static_cast<unsigned long long>(s_asked),
                              static_cast<unsigned long long>(s_registered), static_cast<unsigned long long>(s_registeredCpu));
                 for (int k = 0; k < 32; ++k) if (s_refused[k]) std::fprintf(f, " %d=%llu", k, static_cast<unsigned long long>(s_refused[k]));
-                std::fprintf(f, " ; B4 : %u animes, %u fiches, %llu listes refaites, %llu autres requetes\n", s_animObjects, static_cast<unsigned>(s_anim.size()),
-                             static_cast<unsigned long long>(s_walkBuilds), static_cast<unsigned long long>(s_otherQueries));
+                std::fprintf(f, " ; B4 : %u animes, %u fiches, %llu listes refaites, %llu autres requetes ; FUITE1 : %llu sortis (loin des bandes), %llu fiches, %llu groupes oublies, %u groupes connus\n", s_animObjects, static_cast<unsigned>(s_anim.size()),
+                             static_cast<unsigned long long>(s_walkBuilds), static_cast<unsigned long long>(s_otherQueries),
+                             static_cast<unsigned long long>(s_idleOut), static_cast<unsigned long long>(s_animOut),
+                             static_cast<unsigned long long>(s_groupOut), static_cast<unsigned>(s_groupKind.size()));
                 std::fclose(f);
             }
         if (mode != s_lastMode)
@@ -889,6 +936,40 @@ namespace HD::GpuFixed
         if (s_liveMeshBytes && s_meshBytes > 2 * (s_liveMeshBytes + s_sceneMeshBytes) + (64u << 20) && !HD::GpuScene::FrameBusy())
             ClearAll();   // the shared buffers' dead meshes
         if (s_dirty) Rebuild();
+        // Claude FUITE1 : une fois toutes les 64 requetes, les objets dont aucun slot n'est entre dans une bande du soleil
+        // depuis kIdleQueries sortent (au prochain Rebuild, comme un objet change ; desactives des cette image).
+        if ((s_queryNo & 63u) == 0 && !s_dirty && s_tablesUp && s_slotSeen.size() == s_slotKeys.size())
+        {
+            const uint32_t n = static_cast<uint32_t>(std::min(s_sweep.size(), s_reg.size()));
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                Reg& r = s_reg[i];
+                if (r.dead || r.bad) continue;
+                const Sweep& w = s_sweep[i];
+                bool recent = w.links == 0;
+                for (uint32_t k = 0; k < w.links && !recent; ++k)
+                {
+                    const uint32_t slot = s_links[w.firstLink + k];
+                    recent = slot >= s_slotSeen.size() || s_queryNo - s_slotSeen[slot] < kIdleQueries;
+                }
+                if (recent) continue;
+                r.bad = 1;
+                ++s_idleOut;
+                s_dirty = true;
+            }
+        }
+        // Claude FUITE1 : les groupes de batiments pas parcourus depuis kIdleQueries sont oublies (sauf ceux qui ont un slot :
+        // leurs objets sortent d'abord ci-dessus). Une adresse reutilisee repart ainsi de zero au lieu de tout vider.
+        if ((s_queryNo & 63u) == 32u)
+            for (auto it = s_groupKind.begin(); it != s_groupKind.end();)
+            {
+                if (s_queryNo - it->second.seen >= kIdleQueries && !s_groupSlot.count(reinterpret_cast<uintptr_t>(it->first) | kGroupTag))
+                {
+                    it = s_groupKind.erase(it);
+                    ++s_groupOut;
+                }
+                else ++it;
+            }
         CompareReadback();
         s_inQuery = true;
         s_listProof = mode >= 2 && (s_listCounter++ % 60) == 0 && !s_pending.waiting;
@@ -942,16 +1023,18 @@ namespace HD::GpuFixed
         if (!slot) return;
         const uint32_t s = slot - 1u;
         _InterlockedOr(&s_bits[uint32_t(band) * s_chunkWords + (s >> 5)], long(1u << (s & 31u)));
+        if (s < s_slotSeen.size()) s_slotSeen[s] = s_queryNo;   // Claude FUITE1 (meme valeur pour tous les fils)
     }
 
     void NoteGroup(int band, const void* group, bool interior)
     {
         if (!s_inQuery || band < 0 || band > 2) return;
         const uint8_t kind = interior ? 2 : 1;
-        auto it = s_groupKind.emplace(group, kind).first;
-        if (it->second != kind)
+        auto it = s_groupKind.emplace(group, GroupKind{ kind, s_queryNo }).first;
+        it->second.seen = s_queryNo;   // Claude FUITE1
+        if (it->second.kind != kind)
         {
-            it->second = kind;
+            it->second.kind = kind;
             if (interior && s_groupSlot.count(reinterpret_cast<uintptr_t>(group) | kGroupTag)) s_groupKindChanged = true;
         }
         if (interior || s_groupSlot.empty()) return;
@@ -959,6 +1042,7 @@ namespace HD::GpuFixed
         if (slot == s_groupSlot.end()) return;
         const uint32_t s = slot->second - 1u;
         _InterlockedOr(&s_bits[uint32_t(band) * s_chunkWords + (s >> 5)], long(1u << (s & 31u)));
+        if (s < s_slotSeen.size()) s_slotSeen[s] = s_queryNo;   // Claude FUITE1
     }
 
     bool Take(int band, CMapDoodadDef* doodad)

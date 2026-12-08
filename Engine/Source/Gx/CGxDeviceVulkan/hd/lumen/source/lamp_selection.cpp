@@ -173,6 +173,23 @@ LampFlickerValue FlameFlicker(const FlameProfile& flame, const float* seedPositi
 }
 }
 
+// Claude LAMPE2 2026-11-29: share of a fixed light's shadow (lamp, window). By the clock (LampsAlwaysOn 0): 1, unchanged.
+// Lit at every hour (LampsAlwaysOn, For Ever mode): it follows the light of the moment (SceneLight: the sky and the sun or
+// moon of the Light tables), none in daylight, rising as the light falls and full at night, so a lamp lit by day casts no
+// streaks and its shadows sharpen as dusk comes (and fade at dawn).
+float FixedLightShadowShare(const Config& cfg, const FrameInputs& in)
+{
+    if (!(cfg.lampsAlwaysOn >= 0.5f))
+        return 1.0f;
+    float light[3];
+    SceneLight(in, light);
+    const float day = std::max(cfg.lampShadowDayLight, cfg.lampShadowNightLight + 1e-3f);
+    const float t = std::clamp((day - light[0]) / (day - cfg.lampShadowNightLight), 0.0f, 1.0f);
+    // never exactly 0: LvSuite only draws a cube for a light whose shadow share is above 0, and a light whose cube appears
+    // fades in from black (kLampCubeRow z): at dusk every lamp would blink. A thousandth of a shadow cannot be seen.
+    return std::max(t * t * (3.0f - 2.0f * t), 1e-3f);
+}
+
 float CarriedShadowStrength(const Config& cfg)
 {
     return std::clamp(cfg.lampShadows * cfg.carriedShadows, 0.0f, 1.0f);
@@ -344,7 +361,7 @@ void LampSelection::WriteSlot(int slot, const lampfile::Lamp& lamp, const FrameI
     surface[0] = lamp.color[0] * onSurfaces;
     surface[1] = lamp.color[1] * onSurfaces;
     surface[2] = lamp.color[2] * onSurfaces * flicker.blue;
-    surface[3] = cfg.lampShadows;
+    surface[3] = cfg.lampShadows * (indoor ? 1.0f : FixedLightShadowShare(cfg, in)); // Claude LAMPE2
 
     float view[3];
     TransformDirection(relative, in.cameraRelativeView, view);
@@ -638,7 +655,7 @@ void LampSelection::WriteWindowSlot(int slot, const lampfile::Window& window, co
     float* surface = m_table.texels[kLampSurfaceRow][slot];
     for (int k = 0; k < 3; ++k)
         surface[k] = window.color[k] * scale;
-    surface[3] = cfg.lampShadows;
+    surface[3] = cfg.lampShadows * FixedLightShadowShare(cfg, in); // Claude LAMPE2
 
     const float glow =
         scale * haze * kWindowHaloShare * LampNearCameraShare(cameraYards);

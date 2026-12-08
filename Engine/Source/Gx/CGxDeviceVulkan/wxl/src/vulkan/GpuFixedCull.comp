@@ -341,7 +341,12 @@ void WriteBones(uint oi, uint row, uint rows, uint combo) {
     if (bone == 0u) {
         vec4 r0, r1, r2;
         WorldView(oi, r0, r1, r2);
-        P.p[row] = r0; P.p[row + 1u] = r1; P.p[row + 2u] = r2;
+        // Claude RIGIDE1 (27 nov 2026): a fixed doodad whose sections use several bones that never move (trees of
+        // Duskwood): each of them is a copy of bone 0 in AnimateMT (no 0x280/0x78), so every bone gets world * view.
+        for (uint k = 0u; k * 3u < rows; ++k) {
+            uint to = row + 3u * k;
+            P.p[to] = r0; P.p[to + 1u] = r1; P.p[to + 2u] = r2;
+        }
         return;
     }
     bone -= 1u;

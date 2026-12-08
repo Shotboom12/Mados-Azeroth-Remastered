@@ -19,6 +19,13 @@ namespace wxlvk::vk::pipelines
         uint32_t                     frameSlot = 0;
         float                        wmoBound[4] = { 0.0f, 0.0f, 0.0f, -1.0f };   ///< DrawBound while the group was current
         bool                         onBack    = false;   ///< Claude CPU-B: present::OnBackBuffer() when queued (capture::Open)
+#ifdef WOWDECOMP_FSR
+        // Claude MT6 (2026-12-07): the motion writers' results, made by the front on the engine thread (their histories
+        // are touched by that thread only); the back binds them.
+        float                         rigidReprojection[16] = {};
+        HD::Fsr::Skin::DrawData       skinData;
+        HD::Fsr::WindMotion::DrawData windData;
+#endif
     };
 
     enum class FrontResult : uint32_t

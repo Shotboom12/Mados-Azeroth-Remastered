@@ -24,7 +24,7 @@ void Initialize() {
     if(auto* existing=CVar::LookupRegistered("hdVkRecordThread")) {
         if(existing==control)existing->Set("0",true,false,false,false);
     } else
-        control=CVar::Register("hdVkRecordThread","Vulkan record thread: 0 native, 1 MT1 copy test, 2 MT2 record thread (FSR motion off only; not saved)",
+        control=CVar::Register("hdVkRecordThread","Vulkan record thread: 0 native, 1 MT1 copy test, 2 MT2 record thread (FSR/DLSS motion included since MT6; not saved)",
                        0,"0",Toggle,CATEGORY_GRAPHICS,false,nullptr,false);
 }
 // Claude MT5 (17 nov 2026): hdVkDeltaRegs 1 (default) = a queued draw carries only the vertex registers written since

@@ -196,6 +196,9 @@ namespace wxlvk::vk::pipelines::detail
         const bool gbufVar  = gbufPass && (k.bones & 4u) && fromModules && !pointList
                               && (bones ? (windVar ? vr->gbufWindBones : vr->gbufBones) : (windVar ? vr->gbufWind : vr->gbuf))
                               && (windPix ? pr->gbufWind : pr->gbuf);
+        // Claude HERBE1 (2026-12-07): blended grass (Record.cpp, bit 8192) takes the G-buffer modules only for their
+        // velocity twins: its G-buffer attachments stay as for any blended draw (record zeroed, the rest masked).
+        const bool velocityOnly = gbufVar && (k.bones & 8192u) != 0u && k.blend > 1u;
         char vertPath[160], fragPath[160];   // "translated/" + a manifest path (kPathChars), ".gbuf" added
         VariantPath(vertPath, sizeof vertPath,
                     vr ? (bones ? (windVar ? vr->windBones : vr->bones) : (windVar ? vr->wind : vr->spv)) : "", gbufVar);
@@ -209,7 +212,7 @@ namespace wxlvk::vk::pipelines::detail
             char optionalVert[160],optionalFrag[160];
             const auto suffix=[](char*out,size_t cap,const char*in,const char*tail){const size_t n=std::strlen(in);if(n<4||n+std::strlen(tail)>=cap)return false;std::snprintf(out,cap,"%.*s%s",int(n-4),in,tail);return true;};
             const bool skin=(k.bones&32u)&&k.blend<=1&&k.colorWrite&&bones&&gbufVar&&!windVar&&vr&&vr->skinBones&&pr->velFrag&&SkinLayoutFor(layoutIndex);
-            const bool m4=(k.bones&64u)&&k.blend<=1&&k.colorWrite&&gbufVar&&vr&&(windVar?(bones?vr->windBonesVelocity:vr->windVelocity):vr->grassVelocity)&&(windPix?pr->velFragWind:pr->velFrag)&&MotionWindLayoutFor(layoutIndex,bones);
+            const bool m4=(k.bones&64u)&&(k.blend<=1||velocityOnly)&&k.colorWrite&&gbufVar&&vr&&(windVar?(bones?vr->windBonesVelocity:vr->windVelocity):vr->grassVelocity)&&(windPix?pr->velFragWind:pr->velFrag)&&MotionWindLayoutFor(layoutIndex,bones);
             if(m4&&suffix(optionalVert,sizeof optionalVert,vertPath,".m4vel.spv")&&suffix(optionalFrag,sizeof optionalFrag,fragPath,".vel.spv")&&shaders::GetPath(optionalVert)&&shaders::GetPath(optionalFrag)){
                 std::strcpy(vertPath,optionalVert);std::strcpy(fragPath,optionalFrag);velocityMode=4;
             }else if(skin&&suffix(optionalVert,sizeof optionalVert,vertPath,".skinvel.spv")&&suffix(optionalFrag,sizeof optionalFrag,fragPath,".vel.spv")&&shaders::GetPath(optionalVert)&&shaders::GetPath(optionalFrag)){
@@ -430,10 +433,11 @@ namespace wxlvk::vk::pipelines::detail
         // normal's w, which these pipelines leave masked); each such pipeline is named in the log once, and its draws
         // counted (gbufferNullDraws).
         const uint32_t all = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-        const bool gbufNull = gbufPass && !gbufVar && k.depthTest && k.depthWrite;
+        const bool gbufNull = gbufPass && (!gbufVar || velocityOnly) && k.depthTest && k.depthWrite;
         if (gbufNull)
         {
-            const char* reason = !(k.bones & 4u) ? "not an opaque world draw by its state (blended, colour masked or fixed-function)"
+            const char* reason = velocityOnly    ? "blended grass: velocity only (HERBE1)"
+                               : !(k.bones & 4u) ? "not an opaque world draw by its state (blended, colour masked or fixed-function)"
                                : ffVertex        ? "the fixed-function vertex stage"
                                : !fromModules    ? "a hand-written row"
                                : pointList       ? "a point list"
@@ -452,7 +456,7 @@ namespace wxlvk::vk::pipelines::detail
         for (uint32_t i = 1; i < 6; ++i)
         {
             blends[i].blendEnable    = VK_FALSE;
-            blends[i].colorWriteMask = gbufVar ? all : 0u;
+            blends[i].colorWriteMask = gbufVar && !velocityOnly ? all : 0u;
         }
         if (gbufNull)
         {

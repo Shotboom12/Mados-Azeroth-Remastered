@@ -266,6 +266,12 @@ namespace wxlvk::native::present::detail
         VkImageView   depthSavedView = VK_NULL_HANDLE;
         memory::Block depthSavedBlock;
         VkImageLayout depthSavedLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        // Claude EAUPROF1 (2026-12-06): the depth with the Cata water goes with its depth too (see State).
+        VkImage       depthWater = VK_NULL_HANDLE;
+        VkImageView   depthWaterView = VK_NULL_HANDLE;
+        memory::Block depthWaterBlock;
+        VkImageLayout depthWaterLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        uint64_t      depthWaterSerial = ~0ull;
         VkImage       gbufImage[kGBufferAttachments] = {};
         VkImageView   gbufView[kGBufferAttachments]  = {};
         memory::Block gbufBlock[kGBufferAttachments];
@@ -322,6 +328,14 @@ namespace wxlvk::native::present::detail
         memory::Block  depthSavedBlock;
         VkImageLayout  depthSavedLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         bool           depthSavedValid  = false;
+        // Claude EAUPROF1 (2026-12-06): the depth WITH the Cata water, copied just before the kept depth is put back
+        // (KeepWaterDepth), SAMPLED, for the fog to stop at the water each pixel sees (WaterDepth); valid for the frame
+        // depthWaterSerial only. Made at first use, at the back depth's size.
+        VkImage        depthWater       = VK_NULL_HANDLE;
+        VkImageView    depthWaterView   = VK_NULL_HANDLE;
+        memory::Block  depthWaterBlock;
+        VkImageLayout  depthWaterLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        uint64_t       depthWaterSerial = ~0ull;
         // The own back buffer.
         bool           ownBack     = false;
         bool           modeLogged  = false;

@@ -53,6 +53,7 @@ constexpr int kSurfaceSlots = kMaxLampCount + kWindowSlots + kEffectSlots + kLan
 constexpr int kLampSlots = kSurfaceSlots + kFarHaloSlots;
 
 float CarriedShadowStrength(const Config& cfg);
+float FixedLightShadowShare(const Config& cfg, const FrameInputs& in); // Claude LAMPE2
 float PointLightFalloff(float yards);
 float LampSurfaceReach(float reach);
 float LampDistanceFade(float yards);

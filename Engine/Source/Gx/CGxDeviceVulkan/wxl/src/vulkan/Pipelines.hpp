@@ -127,6 +127,12 @@ namespace wxlvk::vk::pipelines
      * overlay). Record() also forgets on its own when the command buffer handle changes.
      */
     void InvalidateBindings();
+    /// Claude DLSSC1 (2026-12-07): the mip LOD bias of the world's mipmapped textures for the frame about to be
+    /// drawn (before the world scene). DLSS: log2(render / display); FSR: AMD's log2(render / display) - 1; a
+    /// native frame: the engine's own (-0.3, or WXL_VK_MIP_BIAS). A bias set by hand in WXL_VK_MIP_BIAS wins.
+    void SetWorldMipBias(float bias);
+    /// The bias of the frame being drawn (status lines).
+    float WorldMipBias();
     /// Claude CPU-B: InvalidateBindings without the drain: run by a queued pass begin on the record thread, in order.
     void ResetBindings();
 

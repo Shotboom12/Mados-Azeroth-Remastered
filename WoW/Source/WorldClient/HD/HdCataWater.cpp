@@ -652,9 +652,13 @@ void HD::CataWaterBeginLiquidPass() {
     s_submerged = g_gxCataWater.m_enabled && World::SceneCamLiquidStatus(nullptr) != 0;
     {   // HD LV27 (hdLvWaterLamps): seen from above, the Cata water writes its depth for the lamp reflections, and the device
         // keeps the depth before the liquids and puts it back after them (nothing after the water sees its depth).
+        // Claude EAUPROF1 (2026-12-06): the fog's stop at the water (hdBrouillardEauProf) wants that depth too.
         static CVar* waterLamps = nullptr;
+        static CVar* fogWater = nullptr;
         if (!waterLamps) waterLamps = CVar::LookupRegistered("hdLvWaterLamps");
-        g_gxCataWater.m_keepDepth = (g_gxCataWater.m_enabled && !s_submerged && waterLamps && waterLamps->m_intValue != 0) ? 1 : 0;
+        if (!fogWater) fogWater = CVar::LookupRegistered("hdBrouillardEauProf");
+        const bool wanted = (waterLamps && waterLamps->m_intValue != 0) || (fogWater && fogWater->m_intValue != 0);
+        g_gxCataWater.m_keepDepth = (g_gxCataWater.m_enabled && !s_submerged && wanted) ? 1 : 0;
         g_gxCataWater.m_lampWaterCount = 0;   // HD LV28: filled again by this pass's Cata water draws
     }
     RenderMirroredSky();   // HD: tranche 3, before the device's stages (they read it)

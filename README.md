@@ -17,13 +17,13 @@ The v1.0.4 English community update translates the November 24 WaystoneHD panel,
 
 Already using BRUME1? Download `WaystoneHD-English-v1.0.4.zip` from the latest release for the small addon-only update. Close the game normally, back up `Interface/AddOns/WaystoneHD`, and extract into your client folder. See [English update instructions](docs/ENGLISH-UPDATE-v1.0.4.txt) for details and rollback.
 
-## Source version
+## December 7, 2026 source version
 
-The repository now includes Madominator's supplied **BRUME1 source drop**, received November 25, 2026 as two ZIP parts. Native source and shader content changes have been imported; files differing only in line endings keep the repository's existing bytes. The English v1.0.4 WaystoneHD panel is retained and its French base matches the addon supplied with the BRUME1 source.
+The current branch includes Madominator's December 7 source drop with **PLUIE3** applied. The patch limits how far heavy rain can darken local lighting compared with clear weather at the same time of day. The saved console variable `hdPluieLumiere` defaults to `60`. Set it to `0` to restore the original rain lighting.
 
-This is a source publication, not a new renderer build. Compilation and exact reproduction of the published binaries have not been verified. See [BRUME1 provenance and exclusions](NOTICE.md#brume1-source-update--november-25-2026) and [import verification](docs/BRUME1-source-import-20261125.json).
+This source includes Madominator's bilingual Waystone HD panel. In-game, use `/hd en` to select English or `/hd fr` to select French. The player ZIP described above is the November 24 build. Run a build from the current source to use PLUIE3.
 
-Download current source using **Code â†’ Download ZIP**, or clone this repository. The automatic source archives on the earlier v1.0.4 release remain its historical tag snapshot; the full English player package remains attached to that release.
+Download the current source from **Code → Download ZIP**, or clone this repository. See [source provenance and build exclusions](NOTICE.md#december-7-2026-source-update) for details.
 
 ## Source build requirements
 

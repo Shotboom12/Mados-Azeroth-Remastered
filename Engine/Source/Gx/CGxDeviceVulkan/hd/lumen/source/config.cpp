@@ -135,7 +135,10 @@ const FloatSetting kFloatSettings[] = {
     {"LampIndoors", &Config::lampIndoors, 0.0f, 2.0f},
     {"LampLight", &Config::lampLight, 0.0f, 4.0f},
     {"LampDayLight", &Config::lampDayLight, 0.0f, 1.0f},
+    {"LampsAlwaysOn", &Config::lampsAlwaysOn, 0.0f, 1.0f}, // Claude LAMPE1
     {"LampShadows", &Config::lampShadows, 0.0f, 1.0f},
+    {"LampShadowDayLight", &Config::lampShadowDayLight, 0.0f, 4.0f}, // Claude LAMPE2
+    {"LampShadowNightLight", &Config::lampShadowNightLight, 0.0f, 4.0f}, // Claude LAMPE2
     {"CarriedShadows", &Config::carriedShadows, 0.0f, 1.0f},
     {"NightDarkness", &Config::nightDarkness, 0.0f, 0.9f},
     {"WindowLight", &Config::windowLight, 0.0f, 4.0f},

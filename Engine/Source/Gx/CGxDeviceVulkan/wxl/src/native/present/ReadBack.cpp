@@ -194,6 +194,43 @@ namespace wxlvk::native::present
         return true;
     }
 
+    // Claude EAUPROF1 (2026-12-06): the depth as the liquids left it (the Cata water's surface written into it), copied
+    // once for the fog of this frame before RestoreSceneDepth puts the depth of before back.
+    bool KeepWaterDepth(VkCommandBuffer cmd)
+    {
+        if (!s.depthSavedValid || !cmd || !s.depthSampled || s.depthImage == VK_NULL_HANDLE
+            || s.depthLayout == VK_IMAGE_LAYOUT_UNDEFINED || !s.depthExtent.width || !s.depthExtent.height) return false;
+        if (s.depthWater == VK_NULL_HANDLE
+            && !MakeRaw(s.depthFormat, s.depthExtent, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                        s.depthWater, s.depthWaterView, s.depthWaterBlock, "water depth"))
+        {
+            s.depthWater = VK_NULL_HANDLE;
+            return false;
+        }
+        if (s.passOpen && s.passHasDepth && s.passDepth.back) EndPass();
+        const VkImageAspectFlags aspect = AspectOf(s.depthFormat);
+        const VkImageLayout back = s.depthLayout;
+        Barrier(cmd, s.depthImage, aspect, 1, 1, back, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
+        Barrier(cmd, s.depthWater, aspect, 1, 1, s.depthWaterLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true);
+        CopyDepth(cmd, s.depthImage, s.depthWater);
+        Barrier(cmd, s.depthImage, aspect, 1, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, back, false);
+        Barrier(cmd, s.depthWater, aspect, 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
+        s.depthWaterLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        s.depthWaterSerial = s.serial;
+        s.backTouched      = true;
+        return true;
+    }
+
+    bool WaterDepth(VkImageView& view, VkImageLayout& layout)
+    {
+        if (s.depthWaterView == VK_NULL_HANDLE || s.depthWaterSerial != s.serial
+            || s.depthWaterLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return false;
+        view   = s.depthWaterView;
+        layout = s.depthWaterLayout;
+        return true;
+    }
+
     bool RestoreSceneDepth(VkCommandBuffer cmd)
     {
         if (!s.depthSavedValid) return false;

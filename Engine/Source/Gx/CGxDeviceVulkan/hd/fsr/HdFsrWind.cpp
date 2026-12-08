@@ -11,6 +11,9 @@
 #include <cstddef>
 #include <algorithm>
 #include <initializer_list>
+#include <cmath>
+#include <cstring>
+#include "WoW/Source/WorldClient/HD/HdGrassWind.h"
 namespace HD::Fsr::WindMotion{
 namespace{namespace memory=wxlvk::vk::memory;namespace wind=wxlvk::vk::wind;constexpr uint32_t Slots=8,Poses=1024;uint64_t Align(uint64_t n,uint64_t a){return a?((n+a-1)/a)*a:n;}}
 static_assert(sizeof(WXL_VkWindParams)<=WindBytes&&offsetof(WXL_VkWindParams,time)==WindClockRow*16,"wind ABI offsets; no guessed x86 addresses");
@@ -19,6 +22,11 @@ struct Effect::Impl{
  const char*error="";Stats stats;VkDescriptorSetLayout layout{};VkDescriptorPool pool{};uint64_t strides[3]{},gpuBytes=0;
  struct Slot{memory::Buffer buffers[3];VkDescriptorSet set{};uint64_t serial=0;uint32_t cursor=1;};Slot slots[Slots];
  struct Memo{uint64_t serial=0;DrawData data;};Memo memo[Poses];
+ // Claude HERBE2 (2026-12-07): the grass needs no capture. Its previous constants are its current ones plus a difference
+ // the same for every chunk of a frame (wind phases, force, player, render origin, camera), worked out once per frame
+ // into ONE uniform block that every grass draw binds (the 12 grass variants add it, outils-shaders/fsr/M4/tools/herbe_gpu.py).
+ struct GrassSnap{uint64_t serial=0;HD::GrassWindMotionState wind;float viewProj[16]{};};
+ GrassSnap grassPrev;bool grassPrevValid=false;uint64_t grassSerial=0;bool grassOk=false;float grassViewProj[16]{};DrawData grassData;
  PFN_vkCreateDescriptorSetLayout CreateDescriptorSetLayout=nullptr;PFN_vkDestroyDescriptorSetLayout DestroyDescriptorSetLayout=nullptr;PFN_vkCreateDescriptorPool CreateDescriptorPool=nullptr;PFN_vkDestroyDescriptorPool DestroyDescriptorPool=nullptr;PFN_vkAllocateDescriptorSets AllocateDescriptorSets=nullptr;PFN_vkUpdateDescriptorSets UpdateDescriptorSets=nullptr;
 };
 Effect&Global(){static Effect effect;return effect;}
@@ -49,7 +57,7 @@ bool Effect::Init(const WXL_VkRenderApi*api){
 }
 void Effect::BeginFrame(const Frame&f){auto*s=p_;if(!s)return;s->active=false;if(!f.enabled){s->wasEnabled=false;return;}
  if(!f.serial||f.serial<=f.completed||f.slot>=s->device.frameSlots||!f.width||!f.height){s->error="M4 invalid frame";return;}auto&slot=s->slots[f.slot];if(slot.serial>f.completed&&slot.serial!=f.serial){s->error="M4 frame slot in flight";return;}if(f.serial==s->previousFrame){s->error="M4 duplicate frame";return;}
- if(f.reset||!s->wasEnabled||!s->previousFrame||f.serial<=s->previousFrame||f.serial-s->previousFrame!=1||f.epoch!=s->epoch||f.width!=s->frame.width||f.height!=s->frame.height){s->cache.Clear();for(auto&m:s->memo)m.serial=0;}
+ if(f.reset||!s->wasEnabled||!s->previousFrame||f.serial<=s->previousFrame||f.serial-s->previousFrame!=1||f.epoch!=s->epoch||f.width!=s->frame.width||f.height!=s->frame.height){s->cache.Clear();for(auto&m:s->memo)m.serial=0;s->grassPrevValid=false;}
  // Update before ANY draw records this slot's set. Never update a set already bound this frame.
  wind::MotionResources resources{};s->treeReady=wind::MotionResourcesFor(f.slot,resources);s->treeRevision=resources.revision;
  VkDescriptorBufferInfo info[2]={{s->treeReady?resources.block:slot.buffers[2].handle,0,WindBytes},{s->treeReady?resources.data:slot.buffers[1].handle,0,s->treeReady?resources.dataBytes:16}};VkWriteDescriptorSet writes[2]{};
@@ -58,10 +66,50 @@ void Effect::BeginFrame(const Frame&f){auto*s=p_;if(!s)return;s->active=false;if
 }
 void Effect::EndFrame(){if(p_)p_->active=false;}
 bool Effect::CanDraw(const wxlvk::draw::Cmd&c,const wind::Draw*d)const{
- const auto*s=p_;if(!s||!s->active||!Rigid::MotionOwner()||!c.vertexRows||!c.depthWrite||!c.depthTest||c.blend>1||!c.colorWrite||c.topology!=3||!std::isfinite(c.viewport.width)||!std::isfinite(c.viewport.height)||std::fabs(c.viewport.width-float(s->frame.width))>.01f||std::fabs(c.viewport.height-float(s->frame.height))>.01f)return false;
+ const auto*s=p_;if(!s||!s->active||!Rigid::MotionOwner()||!c.vertexRows||!c.depthWrite||!c.depthTest||(c.blend>1&&d)||!c.colorWrite||c.topology!=3||!std::isfinite(c.viewport.width)||!std::isfinite(c.viewport.height)||std::fabs(c.viewport.width-float(s->frame.width))>.01f||std::fabs(c.viewport.height-float(s->frame.height))>.01f)return false;
+ // Claude HERBE1 (2026-12-07): grass drawn blended (DetailDoodad, blend 2, depth written) is taken too; its pipeline
+ // writes only the velocity attachment (Build.cpp, key bit 8192). Trees stay opaque or alpha-keyed only.
  return d?(s->treeReady&&!Rigid::GrassScope()&&std::strncmp(c.vs,"Diffuse_",8)==0):(Rigid::GrassScope()&&(std::strncmp(c.vs,"HdGrass:vs:",11)==0||std::strncmp(c.vs,"DetailDoodad",12)==0));
 }
-DrawData Effect::Record(const wxlvk::draw::Cmd&c,const float misc[4],bool bones,const wind::Draw*d){DrawData data;auto*s=p_;if(!s||!CanDraw(c,d)||!misc)return data;data.serial=s->frame.serial;++s->stats.records;
+namespace{
+// a phase difference brought back to (-pi, pi]: the shader only takes sines of the phases
+float PhaseDelta(double previous,double current){const double twoPi=6.283185307179586;double d=std::fmod(previous-current,twoPi);if(d>3.141592653589793)d-=twoPi;else if(d<=-3.141592653589793)d+=twoPi;return float(d);}
+}
+DrawData Effect::Record(const wxlvk::draw::Cmd&c,const float misc[4],bool bones,const wind::Draw*d){DrawData data;auto*s=p_;if(!s||!CanDraw(c,d)||!misc)return data;
+ // Claude HERBE2: this frame's difference block, built at the frame's first grass draw (its rows c4..c7 are the camera).
+ auto BuildGrass=[&](){
+ s->grassSerial=s->frame.serial;s->grassOk=false;s->grassData=DrawData{};
+ HD::GrassWindMotionState now;const bool have=HD::GrassWindMotion(&now);std::memcpy(s->grassViewProj,c.vertexRows[4],sizeof s->grassViewProj);
+ const auto&p=s->grassPrev;const auto&was=p.wind;
+ const bool sameWaves=std::memcmp(was.dir1,now.dir1,sizeof now.dir1)==0&&std::memcmp(was.dir2,now.dir2,sizeof now.dir2)==0;
+ const bool ok=have&&s->grassPrevValid&&p.serial+1==s->frame.serial&&sameWaves&&was.havePlayer==now.havePlayer&&was.radius>0.f&&now.radius>0.f;
+ s->grassPrev.serial=s->frame.serial;s->grassPrev.wind=now;std::memcpy(s->grassPrev.viewProj,s->grassViewProj,sizeof s->grassViewProj);s->grassPrevValid=have;
+ if(!ok){++s->stats.first;return;}
+ auto&slot=s->slots[s->frame.slot];if(slot.cursor>Poses){++s->stats.capacity;return;}
+ const uint32_t offset=uint32_t(s->strides[0]*slot.cursor);float*block=reinterpret_cast<float*>(static_cast<unsigned char*>(slot.buffers[0].block.mapped)+offset);
+ std::memset(block,0,UniformBytes);float*v=block+17*4; // Regs: p[16], misc, v[256]
+ auto row=[&](uint32_t r)->float*{return v+r*4;};
+ for(int i=0;i<3;++i)row(3)[i]=float(now.view[i]-was.view[i]);                       // chunk translation = corner - render origin
+ for(int i=0;i<16;++i)row(4)[i]=p.viewProj[i]-s->grassViewProj[i];                   // c4..c7: the camera (rows 4..7 follow)
+ row(53)[3]=PhaseDelta(was.phase1,now.phase1);                                       // c53.w wave 1 phase
+ if(now.havePlayer)for(int i=0;i<3;++i)row(54)[i]=float(was.player[i]-now.player[i]); // c54.xyz player - corner
+ row(54)[3]=was.push-now.push;
+ row(55)[0]=1.f/was.radius-1.f/now.radius;row(55)[1]=was.radius-now.radius;          // c55.xy
+ row(56)[0]=was.amp1[0]-now.amp1[0];row(56)[1]=was.amp1[1]-now.amp1[1];              // c56.xy wave 1 sway
+ row(57)[0]=was.amp2[0]-now.amp2[0];row(57)[1]=was.amp2[1]-now.amp2[1];              // c57.xy wave 2 sway
+ row(59)[0]=PhaseDelta(was.phase2,now.phase2);row(59)[3]=was.on-now.on;               // c59.x wave 2 phase, c59.w on
+ for(uint32_t i=0;i<UniformBytes/4;++i)if(!std::isfinite(block[i])){++s->stats.invalid;return;}
+ if(!memory::FlushHost(slot.buffers[0].block)){++s->stats.invalid;return;}
+ ++slot.cursor;s->grassData.offsets[0]=offset;s->grassData.valid=1;s->grassOk=true;++s->stats.uploads;s->stats.gpuBytes+=UniformBytes;
+ };
+ if(!d){ // Claude HERBE2: grass, no capture and no per-draw copy; serial 0 = nothing to commit
+  ++s->stats.records;++s->stats.grass;if(bones){++s->stats.invalid;return data;}
+  if(s->grassSerial!=s->frame.serial)BuildGrass();
+  if(!s->grassOk)return data;
+  if(std::memcmp(c.vertexRows[4],s->grassViewProj,sizeof s->grassViewProj)!=0){++s->stats.conflicts;return data;} // another camera: camera motion
+  ++s->stats.reused;return s->grassData;
+ }
+ data.serial=s->frame.serial;++s->stats.records;
  const auto start=s->frame.profile?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};struct Timer{Impl*s;std::chrono::steady_clock::time_point start;~Timer(){if(s->frame.profile)s->stats.cpuMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();}}timer{s,start};
  uint64_t revision=0;const auto*params=d?wind::MotionSnapshot(s->frame.slot,revision):nullptr;if(d&&(!params||revision!=s->treeRevision)){++s->stats.invalid;s->safe=false;Rigid::UnsafeFrame();return data;}
  Input in;in.pixel=c.pixelConst;in.misc=misc;in.vertex=c.vertexRows;in.highRows=!bones&&c.vconst==wxlvk::draw::Cmd::kVertexRegsHigh?std::min(c.highRows,192u):0;in.high=c.vertexConstHigh;in.kind=d?Kind::Tree:Kind::Grass;in.wind=params;in.windBytes=d?sizeof(*params):0;in.boneRows=bones?Rigid::SkeletonRows():0;in.bones=c.paletteRows;

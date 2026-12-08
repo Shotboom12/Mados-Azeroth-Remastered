@@ -183,7 +183,7 @@ namespace wxlvk::vk::pipelines::detail
             // full-screen passes never do -- reading an image with mip levels (a render target has one)
             // through a linear mip filter (3 .. 7). The bit is part of the set cache's key word below.
             if (s.worldFilter && image->levels > 1 && (samplerKey & 0x7u) >= 3u && c.viewport.maxDepth < kWorldDepthMax)
-                samplerKey |= kSamplerWorldBit;
+                samplerKey |= kSamplerWorldBit | s.worldBiasKey;   // Claude DLSSC1: + this frame's bias level
             VkSampler sampler = s.samplerByKey[SamplerSlot(samplerKey)];
             if (sampler == VK_NULL_HANDLE)
             {
@@ -224,16 +224,23 @@ namespace wxlvk::vk::pipelines::detail
      * rows the engine has ever written (the rest of D3D's register file is still zero and no shader
      * indexes it).
      */
+    // The block's misc row: misc.x = alphaRef / 255 (0 = test off), .yzw the fixed-function selectors. Also read by the
+    // motion writers in RecordFront (Claude MT6), which run before the slice is planned.
+    void MiscRow(const Cmd& c, float misc[4])
+    {
+        misc[0] = c.alphaRef >= 1u ? static_cast<float>(c.alphaRef) / 255.0f : 0.0f;
+        misc[1] = static_cast<float>(c.ffColorMode);
+        misc[2] = static_cast<float>(c.ffColorOp);
+        misc[3] = static_cast<float>(c.ffAlphaOp);
+    }
+
     bool PlanSlice(const Cmd& c, Draft& dr)
     {
         const PipelineEntry* entry = dr.entry;
         const uint32_t frameSlot = dr.frameSlot;
         dr.padded = entry->vconst == Cmd::kVertexRegsHigh ? s.padded256 : s.padded64;
 
-        dr.misc[0] = c.alphaRef >= 1u ? static_cast<float>(c.alphaRef) / 255.0f : 0.0f;
-        dr.misc[1] = static_cast<float>(c.ffColorMode);
-        dr.misc[2] = static_cast<float>(c.ffColorOp);
-        dr.misc[3] = static_cast<float>(c.ffAlphaOp);
+        MiscRow(c, dr.misc);
         constexpr uint32_t kHighMax = Cmd::kVertexRegsHigh - Cmd::kVertexRegs;
         dr.highRows = entry->vconst != Cmd::kVertexRegsHigh ? 0u : (c.highRows < kHighMax ? c.highRows : kHighMax);
         dr.sections[0] = { c.pixelConst, Cmd::kPixelRegs };

@@ -5,7 +5,11 @@
 namespace HD::Lumen {
 // A shared Gpu instance is owned by the native integration. Resize is called outside Record.
 class LampStage {
-public:float sourceScale=1.f; // Claude LV39: hdLvLampSource, times the shader's source radii (0 = hard shadows)
+public:float adapt=1.f; // Claude ADAPT1: hdLvLampAdapt
+ float pcf=1.f; // Claude LAMPEPCF1: hdLvLampPcf, lamp cube shadows in fixed PCF (bit 32 of cLampSurfaces.w)
+public:float half=1.f; // Claude DEMI1: hdLvLampHalf
+ float temporal=0.f;float toPrevious[16]{};bool previousOk=false; // Claude TEMP1: hdLvLampTemporal, this frame's view -> last frame's clip
+float sourceScale=1.f; // Claude LV39: hdLvLampSource, times the shader's source radii (0 = hard shadows)
  float carrierClear=1.2f; // Claude LV39: hdLvCarrierClear, yards round a moving light where units do not shadow it
  int optimization=0,optimizationCheck=0;
  bool Init(Gpu&g){gpu_=&g;return true;}bool Resize(uint32_t width,uint32_t height,uint32_t scale=2);
@@ -16,6 +20,7 @@ public:float sourceScale=1.f; // Claude LV39: hdLvLampSource, times the shader's
  bool ReleaseOptimizationProof(uint64_t completed);
  void Shutdown();Target& Surfaces(){return surfaces_;}Target& Table(){return table_;} /* Claude LV27: the water lamps read it */Target& Halos(){return halos_;}void Reset(){valid_=false;}
 private:Gpu*gpu_=nullptr;Target table_,tiles_,visibility_[2],surfaces_,halos_,blur_;int surfaceSlots_=0,slots_=0;unsigned ping_=0;bool valid_=false;uint32_t width_=0,height_=0,scale_=2;
+ Target hist_[2];bool histValid_=false;uint64_t histSerial_=0; /* Claude TEMP1 */
  Target proofIntermediate_;Target lists_; /* Claude GPU-B : listes de lampes par carre 16x16 */
  Readback proofOriginal_,proofOptimized_,proofRepeat_;bool proofHasRepeat_=false; /* Claude GPU-B : A, B, A' */
  int proofKind_=0;

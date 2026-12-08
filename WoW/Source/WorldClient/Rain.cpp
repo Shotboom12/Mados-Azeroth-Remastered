@@ -3,6 +3,7 @@
 #include <cstdint>
 #include "Engine/Source/Base/Handle.h"
 #include "Engine/Source/ConsoleBase/ConsoleVar.h"
+#include "Engine/Source/ConsoleBase/Types.h" // HD PLUIE2: CATEGORY_GRAPHICS
 #include "Engine/Source/Gx/CGxDevice/CGxShader.h"
 #include "Engine/Source/Gx/CGxTexFlags.h"
 #include "Engine/Source/Gx/CGxVertexPCT.h"
@@ -795,7 +796,21 @@ void Rain::Render() {
         this->RenderPatterPacketsSW();
     }
 
-    this->m_mists.Render();
+    // HD PLUIE2 (Claude 2026-11-30): in the For Ever exact look, Blizzard's rain mist (SnowMist01 puffs of 12 yards
+    // spawned in a 44 x 44 x 25 box around the player) is not drawn: in heavy rain it showed as fog banks appearing on
+    // the player. hdPluieBrume 1 = drawn (before). The drops, splashes and every other weather stay as they were;
+    // my version (hdRendu 0) is unchanged.
+    static CVar* s_rainMist = nullptr;
+    static const CVar* s_rendu = nullptr;
+    if (!s_rainMist) {
+        s_rainMist = CVar::Register("hdPluieBrume", "HD PLUIE2: For Ever exact look (hdRendu 1): 1 = Blizzard's rain mist puffs around the player (before), 0 = none (drops and splashes unchanged)", 0, "0", nullptr, CATEGORY_GRAPHICS, false, nullptr, false);
+    }
+    if (!s_rendu) {
+        s_rendu = CVar::LookupRegistered("hdRendu");
+    }
+    if (!(s_rendu && s_rendu->m_intValue == 1) || (s_rainMist && s_rainMist->m_intValue != 0)) {
+        this->m_mists.Render();
+    }
 }
 
 // VERIFY: 42550704 manual

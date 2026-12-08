@@ -1100,15 +1100,15 @@ FogParams BuildFogParams(const FrameInputs& in, const Config& cfg, const Authore
                  (kLampClearHaze + kLampWeatherHaze * cfg.weatherFog * p.weather) *
                  LampFogDensityGain(NearGroundFogDensity(p) * (1.0f + p.mistBoost));
     p.lampLight = hourly * cfg.lampLight;
-    p.lanternGlow = LampHourWeight(in.dayFraction); // Claude 2026-11-05 lot J2: by the clock (was LampNightWeight(sunElevation))
+    p.lanternGlow = LampHourWeight(cfg, in.dayFraction); // Claude 2026-11-05 lot J2: by the clock (was LampNightWeight(sunElevation))
     p.nightDarkness = hourly * cfg.nightDarkness * LampNightWeight(in.sunElevation) * (1.0f - in.indoors);
-    p.windowLight = hourly * cfg.windowLight * LampHourWeight(in.dayFraction); // Claude 2026-11-05 lot J2: by the clock
+    p.windowLight = hourly * cfg.windowLight * LampHourWeight(cfg, in.dayFraction); // Claude 2026-11-05 lot J2: by the clock
     p.lanternLight = hourly * cfg.lanternLight;
     // Claude J1: spell and corpse lights keep the old day share (0.35, the former LampDayLight default)
     const float effectDayShare = kEffectDayLight + (1.0f - kEffectDayLight) * LampNightWeight(in.sunElevation);
     p.effectLight = hourly * cfg.effectLight * effectDayShare;
     p.corpseLight = hourly * cfg.corpseLight * effectDayShare;
-    p.farLightCore = hourly * cfg.farLights * LampHourWeight(in.dayFraction); // Claude 2026-11-05 lot J2: by the clock
+    p.farLightCore = hourly * cfg.farLights * LampHourWeight(cfg, in.dayFraction); // Claude 2026-11-05 lot J2: by the clock
     CloudShadows(in, cfg, hourly, p);
     ApplyWeatherAndTimeOfDay(in, cfg, p);
     std::copy(fogColor, fogColor + 3, p.overcastSky);
@@ -1361,9 +1361,14 @@ float LampHourWeight(float dayFraction) // Claude 2026-11-05 lot J2
     return 1.0f;
 }
 
+float LampHourWeight(const Config& cfg, float dayFraction) // Claude LAMPE1
+{
+    return cfg.lampsAlwaysOn >= 0.5f ? 1.0f : LampHourWeight(dayFraction);
+}
+
 float LampDayShareAt(const Config& cfg, float dayFraction) // Claude 2026-11-05 lot J2
 {
-    return cfg.lampDayLight + (1.0f - cfg.lampDayLight) * LampHourWeight(dayFraction);
+    return cfg.lampDayLight + (1.0f - cfg.lampDayLight) * LampHourWeight(cfg, dayFraction);
 }
 
 float LampDayShare(const Config& cfg, float sunElevation)

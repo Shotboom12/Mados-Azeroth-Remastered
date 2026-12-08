@@ -620,6 +620,17 @@ void DayNight::FindAndAddZoneLight(const C3Vector* position) {
             info->AddZoneLight(zone.m_lightID, -distance);
         }
     }
+
+    // ZONESH (Claude 2026-12-06, lot H): For Ever's zones of maps 0/1, same rule, after the client's own (none there).
+    // The lights kept are also handed to the HD readers for the whole frame (DoAreaLights empties m_nearLight).
+    const uint32_t first = info->m_nearLightCount;
+    int32_t ids[5];
+    float blends[5];
+    const int32_t found = HD::ForeverZonesFind(s_mapId, position->x, position->y, position->z, ids, blends, 5);
+    for (int32_t i = 0; i < found; i++) {
+        info->AddZoneLight(ids[i], blends[i]);
+    }
+    HD::ForeverZonesSet(&info->m_nearLight[first], &info->m_nearLightBlend[first], static_cast<int32_t>(info->m_nearLightCount - first));
 }
 
 // VERIFY: 4cdcc272 auto

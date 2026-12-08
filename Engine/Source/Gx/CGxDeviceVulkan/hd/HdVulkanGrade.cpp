@@ -267,6 +267,13 @@ float Clamp(float v,float lo,float hi){return std::isfinite(v)?std::clamp(v,lo,h
         float time = HD::DayNightBandTime(info.m_dayProgression * 2880.0f);
         float storm = Clamp(info.m_stormBlend, 0.0f, 1.0f);
         AddLight(luts, lights.m_data[0], time, storm, 1.0f);
+        // ZONESH (lot H): For Ever's zone lights, between the global light and the circles (DayNight::DoAreaLights)
+        const LightRec* zones[5];
+        float zoneWeights[5];
+        for (int32_t i = 0, n = HD::ForeverZonesHere(zones, zoneWeights); i < n; i++) {
+            luts.Scale(1.0f - zoneWeights[i]);
+            AddLight(luts, zones[i], time, storm, zoneWeights[i]);
+        }
 
         struct Near { const LightRec* light; float distSq; float weight; };
         Near nearLights[32];

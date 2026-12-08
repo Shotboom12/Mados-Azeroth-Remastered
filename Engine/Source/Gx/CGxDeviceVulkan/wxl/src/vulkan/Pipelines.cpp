@@ -21,6 +21,7 @@
 #include <intrin.h>
 
 #include <atomic>
+#include <cmath>   // Claude DLSSC1: SetWorldMipBias
 #include <string>
 #include <thread>
 #include <vector>
@@ -362,7 +363,12 @@ namespace wxlvk::vk::pipelines
             s.worldAniso  = asked > 1.0f ? (asked < s.anisoMax ? asked : s.anisoMax) : 0.0f;
             if (s.worldAniso <= 1.0f) s.worldAniso = 0.0f;
             s.worldBias   = settings::MipBiasWanted();
-            s.worldFilter = s.worldAniso > 1.0f || s.worldBias != 0.0f;
+            // Claude DLSSC1: level 0 = the native image's bias; the world variant always, since an upscaler may
+            // ask for a bias of its own on any frame (SetWorldMipBias).
+            s.worldBiasLevels[0] = s.worldBias;
+            s.worldBiasCount     = 1;
+            s.worldBiasKey       = 0;
+            s.worldFilter = true;
             char aniso[96];
             if (s.worldAniso > 1.0f)
                 std::snprintf(aniso, sizeof aniso, "anisotropy %.0fx (%s %.0f, the adapter's limit %.0f)",
@@ -481,6 +487,39 @@ namespace wxlvk::vk::pipelines
 
     void InvalidateBindings() { if(recordthread::Enabled())recordthread::Observe(recordthread::Boundary::Invalidate); s.bound = State::Bound(); }
     void ResetBindings() { s.bound = State::Bound(); }   // Claude CPU-B: a queued pass begin, on the record thread, in order
+
+    // Claude DLSSC1 (2026-12-07): the world textures' mip LOD bias of the frame about to be drawn.
+    void SetWorldMipBias(float bias)
+    {
+        if (!s.ready) return;
+        // A bias given by hand (WXL_VK_MIP_BIAS) is the bias of every frame; NaN or no bias: the native one.
+        if (settings::MipBiasExplicit() || !std::isfinite(bias)) bias = s.worldBias;
+        bias = bias < -2.0f ? -2.0f : (bias > 1.0f ? 1.0f : bias);
+        uint32_t level = 0;
+        for (; level < s.worldBiasCount; ++level)
+            if (std::fabs(s.worldBiasLevels[level] - bias) < 1e-4f) break;
+        if (level == s.worldBiasCount)
+        {
+            if (s.worldBiasCount >= kSamplerBiasLevels)
+            {
+                // Every level is taken (sixteen distinct biases in one session): the nearest one already filed.
+                uint32_t best = 0;
+                for (uint32_t i = 1; i < s.worldBiasCount; ++i)
+                    if (std::fabs(s.worldBiasLevels[i] - bias) < std::fabs(s.worldBiasLevels[best] - bias)) best = i;
+                level = best;
+            }
+            else
+            {
+                s.worldBiasLevels[level] = bias;
+                ++s.worldBiasCount;
+                wxl::ScriptMgr::Log(WXL_LOG_INFO, "vulkan: pipelines: world mip LOD bias level %u = %+.3f", level,
+                                    static_cast<double>(bias));
+            }
+        }
+        s.worldBiasKey = level << kSamplerBiasShift;
+    }
+
+    float WorldMipBias() { return s.worldBiasLevels[(s.worldBiasKey & kSamplerBiasMask) >> kSamplerBiasShift]; }
 
     void LogUnsupported()
     {

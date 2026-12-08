@@ -466,6 +466,8 @@ void BeforeWorld() {
     g.mode = Runtime::Upscale::Off;
     g.gen = false;
     g.dlss = false;
+    // Claude DLSSC1 (2026-12-07): the native image's texture bias unless this frame is upscaled (set below).
+    wxlvk::vk::pipelines::SetWorldMipBias(NAN);
     g.objectRequested=Settings::ObjectMotion();g.motionDebug=Settings::DebugView()>=1&&Settings::DebugView()<=3; // Claude 2026-10-31: views 1..3 = motion (ours), 4..5 = R1 masks
     if(!g.objectRequested&&!g.motionDebug)g.motionInitFailed=false;
     const Runtime::Upscale want = Runtime::Mode();
@@ -507,10 +509,11 @@ void BeforeWorld() {
         g.havePrev = false;
         g.motionInitFailed=false;
         g.jitterIndex = 0;
+        char what[48];   // Claude DLSSC1: every quality (0..4) named, not only 0..3
+        if (want != Runtime::Upscale::Off) std::snprintf(what, sizeof what, "quality %u%s", o.quality, dlss ? ", DLSS" : "");
+        else std::snprintf(what, sizeof what, "frame generation alone");
         wxl::ScriptMgr::Log(WXL_LOG_INFO, "fsr: render size %ux%u for %ux%u (%s)", r.width, r.height, native.width,
-                            native.height, want != Runtime::Upscale::Off ? (o.quality == 0 ? (dlss ? "quality 0, DLSS" : "quality 0") : o.quality == 1
-                            ? (dlss ? "quality 1, DLSS" : "quality 1") : o.quality == 2 ? (dlss ? "quality 2, DLSS" : "quality 2")
-                            : (dlss ? "quality 3, DLSS" : "quality 3")) : "frame generation alone");
+                            native.height, what);
     }
     g.render = r;
     g.native = native;
@@ -568,6 +571,12 @@ void BeforeWorld() {
     g.mode = want;
     g.gen = gen;
     g.dlss = dlss;
+    // Claude DLSSC1 (2026-12-07): the textures' mip bias of an upscaled frame, the upscaler's own formula, from the
+    // real render and display widths of this frame: NVIDIA log2(render / display) (DLAA 0, Quality -0.58), AMD
+    // log2(render / display) - 1 (Native AA -1, Quality -1.58). Before: the launcher's fixed AMD value, also
+    // without any upscaling (the native image's textures shimmered) and never following a change of mode.
+    if (fsr && native.width)
+        wxlvk::vk::pipelines::SetWorldMipBias(static_cast<float>(std::log2(double(r.width) / double(native.width))) - (dlss ? 0.0f : 1.0f));
 
     // The jitter: FSR's own sequence and phase count, applied by the existing owner (a viewport displacement in
     // render pixels). What was really applied is measured again at AfterOpaqueWorld (SceneNow) and handed to FSR.
@@ -849,6 +858,9 @@ void AfterWorld() {
         df.color = HD::Dlss::Image{im.colour.image, im.colour.view, im.colour.format, im.colour.extent.width, im.colour.extent.height};
         df.depth = HD::Dlss::Image{im.fsrDepth.image, im.fsrDepth.view, im.fsrDepth.format, im.fsrDepth.extent.width, im.fsrDepth.extent.height};
         df.motion = HD::Dlss::Image{im.motion.image, im.motion.view, im.motion.format, im.motion.extent.width, im.motion.extent.height};
+        // Claude DLSSC1 (2026-12-07): DLSS gets the transparency mask FSR gets (before: FSR only; particles, spells,
+        // rain and animated textures had no mask and smeared under DLSS).
+        if (masksReady) df.bias = HD::Dlss::Image{reactive.image, reactive.view, reactive.format, reactive.extent.width, reactive.extent.height};
         df.output = HD::Dlss::Image{im.output.image, im.output.view, im.output.format, im.output.extent.width, im.output.extent.height};
         df.quality = o.quality;
         df.jitterX = f.jitter.x;

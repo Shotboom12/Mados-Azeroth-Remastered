@@ -11,6 +11,7 @@
 #include "Engine/Source/Gx/CGxDevice/CGxDevice.h"
 #include "Engine/Source/Gx/Types.h"
 #include "Engine/Source/ShaderEffect/ShaderEffect.h"
+#include "WoW/Source/WorldClient/HD/HdWorldLightingFrame.h" // MODELES1: the world hemisphere ratios
 #endif
 namespace HD::VulkanModelLights {
 void Process(Block& b,uint32_t selected,Mode mode,float gain,Stats& stats){
@@ -37,7 +38,8 @@ static_assert(offsetof(LocalLights,m_constantAttenuation)==offsetof(Block,consta
 static_assert(offsetof(LocalLights,m_linearAttenuation)==offsetof(Block,linear),"native attenuation layout changed");
 static_assert(offsetof(LocalLights,m_quadraticAttenuation)==offsetof(Block,quadratic),"native attenuation layout changed");
 namespace {
-CVar *mode=nullptr,*gain=nullptr,*info=nullptr;Stats window;bool active=false;ULONGLONG lastReport=0;uint32_t lastMode=0;char lastInfo[256]{};
+CVar *mode=nullptr,*gain=nullptr,*info=nullptr,*feModels=nullptr,*feLinear=nullptr; // MODELES1: feModels, feLinear
+Stats window;bool active=false;ULONGLONG lastReport=0;uint32_t lastMode=0;char lastInfo[256]{};
 CVar* Var(const char*name,const char*help,const char*value,uint32_t flags){if(auto*old=CVar::LookupRegistered(name))return old;return CVar::Register(name,help,flags,value,nullptr,CATEGORY_GRAPHICS,false,nullptr,false);}
 void Info(const char*value){if(info && std::strcmp(lastInfo,value)){std::snprintf(lastInfo,sizeof lastInfo,"%s",value);info->Set(lastInfo,true,false,false,false);}}
 uint32_t CurrentMode(){int value=mode?mode->m_intValue:0;return value>=0&&value<=3?uint32_t(value):0;}
@@ -47,6 +49,8 @@ void Init(){
     mode=Var("hdModelLightTest","HD: existing M2 point-light diagnostic: 0 off, 1 observe, 2 cut lamps, 3 gain","0",0);
     gain=Var("hdModelLightGain","HD: diagnostic gain in mode 3, 0..4 (1 unchanged)","1",0);
     info=Var("hdModelLightInfo","HD: local model-light diagnostics (constant blocks, not draw counts)","off",0);
+    feModels=Var("hdModeleForever","MODELES1: 1 = For Ever's lighting of the models (sky / horizon / ground ambient, wrap, sun per pixel), 0 = the 3.3.5 lighting (before)","1",0);
+    feLinear=CVar::LookupRegistered("hdTerrainLinear"); // registered by the ground (HdTerrain.cpp) before the device, else read later
     active=true;window={};lastReport=0;lastMode=0;Info("off");
 }
 void InspectAndFilter(LocalLights& native,uint32_t selected){
@@ -64,5 +68,36 @@ void Tick(){
         static_cast<unsigned long long>(window.blocks),static_cast<unsigned long long>(window.litBlocks),window.maxSelected,window.peak,static_cast<unsigned long long>(window.invalid));Info(text);window={};
 }
 void Shutdown(){active=false;window={};lastReport=0;lastMode=0;Info("off");}
+// MODELES1 (Claude 2026-12-07): see the header. One row per world view and light publication, kept per thread.
+namespace {
+float Q(float v,float lo,float hi){float t=(v-lo)/(hi-lo);t=t<0?0:(t>1?1:t);return std::floor(t*4095.0f+0.5f);}
+}
+void ForeverRow(float row[4]){
+    row[0]=row[1]=row[2]=row[3]=0.0f;
+    if(!active||!g_theGxDevicePtr)return;
+    if(!feModels||feModels->m_intValue==0)return;
+    if(!feLinear)feLinear=CVar::LookupRegistered("hdTerrainLinear");
+    const bool linear=!feLinear||feLinear->m_intValue!=0;
+    CGxMatrixStack& stack=g_theGxDevicePtr->m_xforms[GxXform_View];
+    const C44Matrix& view=stack.m_mtx[stack.m_level];
+    struct Cache {float c0=0,c1=0,c2=0;uint64_t revision=~uint64_t(0);bool linear=false;float row[4]{};};
+    thread_local Cache cache;
+    const uint64_t revision=HD::WorldLightRevision();
+    if(cache.revision==revision&&cache.linear==linear&&cache.c0==view.c0&&cache.c1==view.c1&&cache.c2==view.c2){
+        std::memcpy(row,cache.row,sizeof cache.row);return;
+    }
+    // the world's +z in view space: the view matrix's third row (row vectors)
+    float ux=view.c0,uy=view.c1,uz=view.c2;const float len=std::sqrt(ux*ux+uy*uy+uz*uz);
+    if(!(len>1e-6f))return;
+    ux/=len;uy/=len;uz/=len;
+    float h[3]={1,1,1},g[3]={1,1,1};
+    HD::CurrentWorldHemisphere(h,g);
+    cache.row[0]=(uz<0?-1.0f:1.0f)*(1.0f+Q(ux,-1,1)+4096.0f*Q(uy,-1,1));
+    cache.row[1]=(linear?1.0f:-1.0f)*(1.0f+Q(h[0],0,4)+4096.0f*Q(h[1],0,4));
+    cache.row[2]=Q(h[2],0,4)+4096.0f*Q(g[0],0,4);
+    cache.row[3]=Q(g[1],0,4)+4096.0f*Q(g[2],0,4);
+    cache.c0=view.c0;cache.c1=view.c1;cache.c2=view.c2;cache.revision=revision;cache.linear=linear;
+    std::memcpy(row,cache.row,sizeof cache.row);
+}
 #endif
 }

@@ -55,7 +55,7 @@ void LampStage::PollOptimizationProof(uint64_t completed) {
     const auto* original = static_cast<const unsigned char*>(gpu_->Ready(proofOriginal_, completed));
     const auto* optimized = static_cast<const unsigned char*>(gpu_->Ready(proofOptimized_, completed));
     if (FILE* log = std::fopen("Logs\\lumen-preuve.txt", "a")) {
-        const char* effect = proofKind_ == 1 ? "LampSurfaces" : proofKind_ == 3 ? "LampSurfaces listes 16x16 GPU-B" : proofKind_ == 4 ? "LampSurfaces TEMOIN GPU-B" : proofKind_ == 5 ? "LampSurfaces controle GPU-B" : "LampBlur";
+        const char* effect = proofKind_ == 1 ? "LampSurfaces" : proofKind_ == 3 ? "LampSurfaces listes 16x16 GPU-B" : proofKind_ == 4 ? "LampSurfaces TEMOIN GPU-B" : proofKind_ == 5 ? "LampSurfaces controle GPU-B" : proofKind_ == 6 ? "LampSurfaces DEMI1 (demi contre pleine resolution)" : "LampBlur";
         if (original && optimized && proofOriginal_.usedBytes == proofOptimized_.usedBytes) {
             const size_t texels = static_cast<size_t>(proofOriginal_.usedBytes / 8);
             size_t different = 0, overOne = 0;
@@ -152,6 +152,7 @@ bool LampStage::RecordSurfaces(const Uniforms& common, Texture depth, Texture oc
     bool check = false;
     if (ctx->serial >= proofNext_ && ((optimizationCheck == 1 && surfaceSupported)
         || (optimizationCheck == 2 && blurSupported)
+        || (optimizationCheck == 6 && surfaceSupported) // Claude DEMI1
         || (optimizationCheck >= 3 && cullSupported))) {
         proofNext_ = ctx->serial + 120;
         check = PrepareOptimizationProof(ctx->completedSerial);
@@ -168,7 +169,7 @@ bool LampStage::RecordSurfaces(const Uniforms& common, Texture depth, Texture oc
     auto u = common;
     u.r[1][0] = 1;
     u.r[8] = {float(width_), float(height_), 1.f/width_, 1.f/height_};
-    u.r[9] = {float(surfaceSlots_), sourceScale, carrierClear, 0};
+    u.r[9] = {float(surfaceSlots_), sourceScale, carrierClear, (adapt > 0.5f ? 1.f : 0.f) + (pcf > 0.5f ? 32.f : 0.f)}; // Claude LAMPEPCF1: + 32 // Claude ADAPT1: w read by the optimized kernel only
     u.r[10] = sun;
     u.r[11] = {body.base[0], body.base[1], body.base[2], body.radius};
     u.r[12] = {body.up[0], body.up[1], body.up[2], body.height};
@@ -206,8 +207,56 @@ bool LampStage::RecordSurfaces(const Uniforms& common, Texture depth, Texture oc
     std::array<Texture,16> mainT = t;
     if (optCull && !buildLists(0.f, mainU, mainT))
         return false;
-    if (!gpu_->Run(surfaceKernel, mainU, mainT, surfaces_))
+    // Claude DEMI1 : la passe demi (pixel (2x, 2y) ecrit en (x, y) de blur_, libre jusqu'au flou), puis le remplissage pleine resolution
+    // qui l'agrandit (les pixels sans voisin de meme surface sont calcules en entier). Le flou suit comme avant.
+    const float adaptBit = (adapt > 0.5f ? 1.f : 0.f) + (pcf > 0.5f ? 32.f : 0.f); // Claude LAMPEPCF1: + 32
+    const bool useHalf = optSurface && half > 0.5f && lampView == 0;
+    // Claude TEMP1 (hdLvLampTemporal) : la passe demi en damier (w & 8), puis l'historique de cette image (w & 16, taille demi) que le
+    // remplissage lit a la place de l'image demi. Deux historiques qui s'echangent a chaque image ; a un changement de taille ou une
+    // image manquee il repart (les voisins seuls pour ce coup-la).
+    bool temporalOn = useHalf && temporal > 0.5f;
+    const uint32_t histW = (width_ + 1) / 2, histH = (height_ + 1) / 2;
+    for (auto& hst : hist_)
+        if (hst.handle && (!temporalOn || hst.extent.width != histW || hst.extent.height != histH)) { gpu_->Retire(hst); histValid_ = false; }
+    for (auto& hst : hist_)
+        if (temporalOn && !hst.handle && !gpu_->Create(hst, histW, histH, VK_FORMAT_R16G16B16A16_SFLOAT) /* le format de sortie des surfaces */) { temporalOn = false; histValid_ = false; }
+    const unsigned histCur = unsigned(ctx->serial & 1u);
+    const bool histOk = temporalOn && histValid_ && previousOk && ctx->serial > histSerial_ && ctx->serial - histSerial_ <= 2;
+    const float temporalBit = temporalOn ? 8.f : 0.f;
+    if (useHalf) {
+        Uniforms halfU = mainU;
+        halfU.r[9][3] = adaptBit + 2.f + temporalBit;
+        halfU.r[104] = {float(histCur), histOk ? 1.f : 0.f, 0, 0};
+        if (!gpu_->Run(Kernel::LampSurfacesOptimized, halfU, mainT, blur_, nullptr, {temporalOn ? (histW + 1) / 2 : histW, histH}))
+            return false;
+        if (temporalOn) {
+            Uniforms histU = mainU;
+            histU.r[9][3] = adaptBit + 16.f;
+            std::memcpy(&histU.r[100], toPrevious, sizeof toPrevious);
+            histU.r[104] = halfU.r[104];
+            std::array<Texture,16> histT = mainT;
+            histT[12] = gpu_->Sample(blur_);
+            histT[13] = gpu_->Sample(hist_[histCur ^ 1u]);
+            if (!gpu_->Run(Kernel::LampSurfacesOptimized, histU, histT, hist_[histCur]))
+                return false;
+            histValid_ = true;
+            histSerial_ = ctx->serial;
+        } else
+            histValid_ = false;
+        Uniforms fillU = mainU;
+        fillU.r[9][3] = adaptBit + 4.f + temporalBit;
+        std::array<Texture,16> fillT = mainT;
+        fillT[12] = gpu_->Sample(temporalOn ? hist_[histCur] : blur_);
+        if (!gpu_->Run(Kernel::LampSurfacesOptimized, fillU, fillT, surfaces_))
+            return false;
+    } else if (!gpu_->Run(surfaceKernel, mainU, mainT, surfaces_))
         return false;
+    if (check && optimizationCheck == 6 && optSurface) { // Claude DEMI1 : la reference = le meme noyau optimise en pleine resolution
+        Uniforms fullU = mainU;
+        fullU.r[9][3] = adaptBit;
+        if (gpu_->Run(Kernel::LampSurfacesOptimized, fullU, mainT, blur_))
+            RecordOptimizationProof(blur_, surfaces_, 6);
+    }
     // Claude GPU-B : 3 = l'autre de la paire (listes 16x16 / tuiles 64) ; 4 = temoin, listes a portee reduite (doit differer) ;
     // 5 = controle, le meme calcul deux fois. A' (le premier calcul relance) doit egaler A, sinon la paire est dite instable.
     if (check && optimizationCheck >= 3 && optSurface) {
@@ -256,7 +305,7 @@ bool LampStage::RecordSurfaces(const Uniforms& common, Texture depth, Texture oc
     return true;
 }
 bool LampStage::RecordHalos(const Uniforms&common,Texture depth,Texture fog,float blend,bool transmittance,bool tiles,std::array<float,4> fogUV){if(!gpu_||!halos_.handle||!depth.view||!fog.view)return false;if(!valid_)for(auto&v:visibility_)if(!gpu_->Clear(v,{1,1,1,1}))return false;auto u=common;std::array<Texture,16>t{};t[0]=depth;t[1]=gpu_->Sample(visibility_[ping_]);t[2]=gpu_->Sample(table_);u.r[9]={valid_?blend:1,0,0,0};unsigned next=1-ping_;if(!gpu_->Run(Kernel::LampVisibility,u,t,visibility_[next]))return false;ping_=next;valid_=true;u=common;u.r[1][0]=float(scale_);u.r[8]={float(halos_.extent.width),float(halos_.extent.height),1.f/halos_.extent.width,1.f/halos_.extent.height};u.r[9][0]=float(slots_);u.r[10]={1.f/tiles_.extent.width,1.f/tiles_.extent.height,float(((height_+63)/64)*Source::kLampTileBlockHeight),tiles?64.f:0};u.r[11]={transmittance?1.f:0.f,0,0,0};u.r[12]=fogUV;t={};t[0]=depth;t[1]=fog;t[2]=gpu_->Sample(visibility_[ping_]);t[3]=gpu_->Sample(table_);t[4]=gpu_->Sample(tiles_);return gpu_->Run(Kernel::LampHalos,u,t,halos_);}
-void LampStage::Shutdown(){if(!gpu_)return;for(auto*t:{&table_,&tiles_,&visibility_[0],&visibility_[1],&surfaces_,&halos_,&blur_,&proofIntermediate_,&lists_})gpu_->Retire(*t);ping_=0;valid_=false;}
+void LampStage::Shutdown(){if(!gpu_)return;for(auto*t:{&table_,&tiles_,&visibility_[0],&visibility_[1],&surfaces_,&halos_,&blur_,&proofIntermediate_,&lists_,&hist_[0],&hist_[1]})gpu_->Retire(*t);ping_=0;valid_=false;histValid_=false; /* Claude TEMP1 */}
 bool FogStage::Resize(uint32_t w,uint32_t h,uint32_t scale){if(!gpu_||!w||!h||scale<1||scale>4)return false;Shutdown();w=(w+scale-1)/scale;h=(h+scale-1)/scale;bool ok=gpu_->Create(current_,w,h,VK_FORMAT_R16G16B16A16_SFLOAT)&&gpu_->Create(history_[0],w,h,VK_FORMAT_R16G16B16A16_SFLOAT)&&gpu_->Create(history_[1],w,h,VK_FORMAT_R16G16B16A16_SFLOAT);if(!ok)Shutdown();return ok;}
 bool FogStage::Record(const Uniforms&march,const Uniforms&temporal,const std::array<Texture,16>&inputs,unsigned quality,bool memory,bool reset,bool fast){if(!gpu_||!current_.handle||!inputs[0].view||!inputs[1].view||quality<1||quality>3)return false;if(memory&&(!inputs[3].view||!inputs[4].view))return false;if(!valid_||reset)for(auto&t:history_)if(!gpu_->Clear(t,{0,0,0,0}))return false;
  // Claude BRUME1 (hdBrume1): no shafts (c36.z), no image shadows (c10.z), no clouds (c54.w), no ceiling (c66.z), no terrain map (c43.zw)

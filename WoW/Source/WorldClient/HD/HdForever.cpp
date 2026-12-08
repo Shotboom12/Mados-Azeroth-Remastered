@@ -5,6 +5,10 @@
 #include "WoW/Source/WorldClient/HD/HdWorldLightingFrame.h"
 #include "WoW/Source/WorldClient/HD/HdArLight.h"
 #include "WoW/Source/DB/Rec/LightIntBandRec.h"
+#include "WoW/Source/WorldClient/CWorldMath.h" // ZONESH
+#include "Engine/Source/Tempest/C2Vector.h" // ZONESH
+#include <algorithm> // RENDU1
+#include <cstddef> // RENDU1
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -101,8 +105,8 @@ namespace {
         registered = true;
         s_intensityVar = CVar::Register("hdForeverIntensity", "HD: compatibility fog intensity: 0 off, 1 authored, 2 darkening only. World intensity uses its own catalogue policy", 1, "2", nullptr, CATEGORY_GRAPHICS, false, nullptr, false);
         s_info = CVar::Register("hdForeverInfo", "HD: what hdForever loaded (read only)", 0, "not loaded yet", nullptr, CATEGORY_GRAPHICS, false, nullptr, false);
-        s_nightSpec = CVar::Register("hdForeverNightSpec", "HD: 0 = fade out night specular, 1 = use For Ever moon specular", 1, "0", nullptr, CATEGORY_GRAPHICS, false, nullptr, false);
-        s_worldInfo = CVar::Register("foreverWorldInfo", "For Ever world-light status (read only)", 0, "not loaded", nullptr, CATEGORY_GRAPHICS, false, nullptr, false);
+        s_nightSpec = CVar::Register("hdForeverNightSpec", "HD: 0 = fade out night specular, 1 = use Azeroth Remastered moon specular", 1, "0", nullptr, CATEGORY_GRAPHICS, false, nullptr, false);
+        s_worldInfo = CVar::Register("foreverWorldInfo", "Azeroth Remastered world-light status (read only)", 0, "not loaded", nullptr, CATEGORY_GRAPHICS, false, nullptr, false);
         if (s_worldInfo) s_worldInfo->SetReadOnly(true);
     }
 
@@ -125,8 +129,8 @@ namespace {
         if (!s_worldInfo) return;
         char text[260];
         std::snprintf(text, sizeof text,
-            "%s: %u For Ever records, %u converted profiles, emergency default %d%s, %u emergency uses",
-            s_worldPolicyValid ? "For Ever + Azeroth Remastered" : "ERROR forever_world_policy.txt",
+            "%s: %u Azeroth Remastered records, %u converted profiles, emergency default %d%s, %u emergency uses",
+            s_worldPolicyValid ? "Azeroth Remastered" : "ERROR forever_world_policy.txt",
             static_cast<unsigned>(s_records.size()), static_cast<unsigned>(s_baseProfiles.size()),
             int(s_worldDefaultId), s_worldDefault ? "" : " (missing)", s_worldFallbacks);
         s_worldInfo->SetReadOnly(false);
@@ -307,6 +311,39 @@ namespace {
         return layers;
     }
 
+    // BRUIT1 (Claude 2026-12-06): forever_data\hd_forever_fognoise.txt (V 1), after LoadFog: "N setting time layer colour
+    // d0x d0y d0z d1x d1y d1z strength tile0 tile1 speed0 speed1", the noise of a layer of hd_forever_fog.txt.
+    // Returns the layers given their noise (-1 = no file).
+    int32_t LoadFogNoise() {
+        FILE* file = OpenData("hd_forever_fognoise.txt");
+        if (!file) return -1;
+        char line[512];
+        int32_t count = 0;
+        while (fgets(line, sizeof(line), file)) {
+            if (line[0] != 'N') continue;
+            char* p = line + 1;
+            int32_t setting = strtol(p, &p, 10);
+            int32_t time = strtol(p, &p, 10);
+            int32_t index = strtol(p, &p, 10);
+            auto found = s_fog.find(setting);
+            if (index < 0 || index > 2 || found == s_fog.end()) continue;
+            HD::ForeverFogLayer* layer = nullptr;
+            for (FogKey& key : found->second) if (key.time == time) { layer = &key.layers[index]; break; }
+            if (!layer || !(layer->flags & 4)) continue;
+            SetColor(layer->noiseColor, static_cast<uint32_t>(strtoul(p, &p, 16)));
+            for (int32_t o = 0; o < 2; o++) for (int32_t c = 0; c < 3; c++) layer->noiseDir[o][c] = strtof(p, &p);
+            layer->noiseStrength = strtof(p, &p);
+            layer->noiseTile[0] = strtof(p, &p);
+            layer->noiseTile[1] = strtof(p, &p);
+            layer->noiseSpeed[0] = strtof(p, &p);
+            layer->noiseSpeed[1] = strtof(p, &p);
+            layer->noiseWeight = 1.0f;
+            count++;
+        }
+        fclose(file);
+        return count;
+    }
+
     // forever_data\hd_forever_grading.txt: "G setting time lut"
     int32_t LoadGrading() {
         static const char* paths[] = {
@@ -361,6 +398,58 @@ namespace {
         return settings;
     }
 
+    // RENDU1 (Claude 2026-11-28): For Ever's classic LightData fog, read on first use (hdRendu 1 only), so the
+    // default render never opens the file. "C setting time" + the columns of make_hd_forever_classicfog.py.
+    struct ClassicKey { int32_t time; HD::ForeverClassicFog fog; };
+    std::unordered_map<int32_t, std::vector<ClassicKey>> s_classic;
+    bool s_classicTried = false;
+    void ClassicColor(float* dst, uint32_t rgb) {
+        dst[0] = ((rgb >> 16) & 0xFF) * (1.0f / 255.0f);
+        dst[1] = ((rgb >> 8) & 0xFF) * (1.0f / 255.0f);
+        dst[2] = (rgb & 0xFF) * (1.0f / 255.0f);
+    }
+    void LoadClassic() {
+        s_classicTried = true;
+        FILE* file = OpenData("hd_forever_classicfog.txt");
+        if (!file) return;
+        char line[640];
+        while (fgets(line, sizeof(line), file)) {
+            if (line[0] != 'C') continue;
+            char* p = line + 1;
+            int32_t setting = strtol(p, &p, 10);
+            ClassicKey key{};
+            key.time = strtol(p, &p, 10);
+            HD::ForeverClassicFog& f = key.fog;
+            float* first[] = {&f.fogEnd, &f.fogScaler, &f.fogDensity, &f.fogHeight, &f.fogHeightScaler, &f.fogHeightDensity,
+                              &f.fogZScalar, &f.mainStart, &f.mainEnd, &f.sunFogAngle};
+            for (float* v : first) *v = strtof(p, &p);
+            uint32_t endColor = strtoul(p, &p, 16);
+            f.endFogColorDistance = strtof(p, &p);
+            f.fogStartOffset = strtof(p, &p);
+            uint32_t sunColor = strtoul(p, &p, 16);
+            f.sunFogStrength = strtof(p, &p);
+            uint32_t heightColor = strtoul(p, &p, 16);
+            uint32_t endHeightColor = strtoul(p, &p, 16);
+            uint32_t skyColor = strtoul(p, &p, 16);
+            for (float* a : {f.heightCoeff, f.mainCoeff, f.heightDensityCoeff})
+                for (int i = 0; i < 4; i++) a[i] = strtof(p, &p);
+            // WebWowViewerCpp fixLightTimedData: missing colours take the sky fog colour, the end height colour the end colour
+            if (!endColor) endColor = skyColor;
+            if (!heightColor) heightColor = skyColor;
+            if (!endHeightColor) endHeightColor = endColor;
+            ClassicColor(f.endFogColor, endColor);
+            ClassicColor(f.sunFogColor, sunColor);
+            ClassicColor(f.fogHeightColor, heightColor);
+            ClassicColor(f.endFogHeightColor, endHeightColor);
+            ClassicColor(f.skyFogColor, skyColor);
+            f.sunAngleBlend = 1.0f;
+            s_classic[setting].push_back(key);
+        }
+        fclose(file);
+        for (auto& entry : s_classic)
+            std::sort(entry.second.begin(), entry.second.end(), [](const ClassicKey& a, const ClassicKey& b) { return a.time < b.time; });
+    }
+
     void Load() {
         s_triedLoad = true;
         FILE* file = OpenData("hd_forever_light.txt");
@@ -379,6 +468,7 @@ namespace {
         if (haveSky) badLines += LoadBands(skyFile);
 
         int32_t fogLayers = LoadFog(); // HD: Forever fog for hdFog
+        LoadFogNoise(); // BRUIT1: the noise of those layers
         int32_t gradeKeys = LoadGrading(); // HD: Forever colour grading for hdGrade
         int32_t intensitySettings = LoadIntensity(); // HD: INT1
         LoadWorldPolicy();
@@ -550,6 +640,16 @@ float HD::ForeverSpecularScale(float dayProgression) {
     return s < 0.0f ? 0.0f : (s > 1.0f ? 1.0f : s);
 }
 
+bool HD::ForeverSettingWithoutFog(const LightRec* light, int32_t slot) {
+    RegisterCVars();
+    if (!s_triedLoad) Load();
+    if (!light || slot < 0 || slot > 7) return false;
+    const int32_t foreverId = SettingFor(light, slot, true);
+    if (!foreverId) return false;
+    auto fog = s_fog.find(foreverId);
+    return fog == s_fog.end() || fog->second.empty();
+}
+
 bool HD::ForeverFogAt(const LightRec* light, int32_t slot, float time, ForeverFog* out) {
     RegisterCVars();
     if (!s_triedLoad) Load();
@@ -587,10 +687,73 @@ bool HD::ForeverFogAt(const LightRec* light, int32_t slot, float time, ForeverFo
                 out->layers[i].diffuse[c] = out->layers[i].diffuse[c] * scale > 1.0f ? 1.0f : out->layers[i].diffuse[c] * scale;
                 out->layers[i].emissive[c] = out->layers[i].emissive[c] * scale > 1.0f ? 1.0f : out->layers[i].emissive[c] * scale;
                 out->layers[i].shadow[c] = out->layers[i].shadow[c] * scale > 1.0f ? 1.0f : out->layers[i].shadow[c] * scale;
+                out->layers[i].noiseColor[c] = out->layers[i].noiseColor[c] * scale > 1.0f ? 1.0f : out->layers[i].noiseColor[c] * scale; // BRUIT1
             }
         }
     }
     return true;
+}
+
+// RENDU1 (Claude 2026-11-28): the classic fog between the two time keys around `time`, like ForeverFogAt.
+// Sun fog (WebWowViewerCpp DayNightLightHolder): a key with SunFogAngle >= 1 has none; the blend fades it in/out.
+bool HD::ForeverClassicFogAt(const LightRec* light, int32_t slot, float time, ForeverClassicFog* out) {
+    RegisterCVars();
+    if (!s_triedLoad) Load();
+    if (!s_classicTried) LoadClassic();
+    if (!light || slot < 0 || slot > 7 || !out) return false;
+    int32_t foreverId = SettingFor(light, slot, true);
+    if (!foreverId) return false;
+    auto found = s_classic.find(foreverId);
+    if (found == s_classic.end() || found->second.empty()) return false;
+    const std::vector<ClassicKey>& keys = found->second;
+    int32_t times[kMaxKeys];
+    int32_t count = static_cast<int32_t>(keys.size() < kMaxKeys ? keys.size() : kMaxKeys);
+    for (int32_t i = 0; i < count; i++) times[i] = keys[i].time;
+    int32_t index, next;
+    float t;
+    BandTimeRange(times, count, time, index, t, next);
+    const ForeverClassicFog& a = keys[index].fog;
+    const ForeverClassicFog& b = keys[next].fog;
+    auto mix = [t](float x, float y) { return x + (y - x) * t; };
+    ForeverClassicFog r = a;
+    const float* pa = &a.fogEnd; const float* pb = &b.fogEnd; float* pr = &r.fogEnd;
+    const size_t n = offsetof(ForeverClassicFog, sunAngleBlend) / sizeof(float);
+    for (size_t i = 0; i < n; i++) pr[i] = mix(pa[i], pb[i]);
+    const float angleA = a.sunFogAngle, angleB = b.sunFogAngle;
+    if (angleA >= 1.0f && angleB >= 1.0f) { r.sunAngleBlend = 1.0f; r.sunFogStrength = 0.0f; }
+    else if (angleA >= 1.0f) { r.sunAngleBlend = t; r.sunFogAngle = angleB; r.sunFogStrength = b.sunFogStrength; }
+    else if (angleB >= 1.0f) { r.sunAngleBlend = 1.0f - t; r.sunFogAngle = angleA; r.sunFogStrength = a.sunFogStrength; }
+    else r.sunAngleBlend = 1.0f;
+    *out = r;
+    return true;
+}
+
+// BRUIT1 (Claude 2026-12-06): the noise of two present layers. A side without noise takes the other's pattern and only
+// its weight blends (the pattern does not slide from one tile size to a tile of 0).
+static void LerpFogNoise(HD::ForeverFogLayer& a, const HD::ForeverFogLayer& b, float t) {
+    if (a.noiseWeight <= 0.0f && b.noiseWeight <= 0.0f) return;
+    if (b.noiseWeight <= 0.0f) { a.noiseWeight *= 1.0f - t; return; }
+    if (a.noiseWeight <= 0.0f) {
+        const float weight = b.noiseWeight * t;
+        a.noiseStrength = b.noiseStrength;
+        for (int32_t c = 0; c < 3; c++) a.noiseColor[c] = b.noiseColor[c];
+        for (int32_t o = 0; o < 2; o++) {
+            for (int32_t c = 0; c < 3; c++) a.noiseDir[o][c] = b.noiseDir[o][c];
+            a.noiseTile[o] = b.noiseTile[o];
+            a.noiseSpeed[o] = b.noiseSpeed[o];
+        }
+        a.noiseWeight = weight;
+        return;
+    }
+    a.noiseWeight += (b.noiseWeight - a.noiseWeight) * t;
+    a.noiseStrength += (b.noiseStrength - a.noiseStrength) * t;
+    for (int32_t c = 0; c < 3; c++) a.noiseColor[c] += (b.noiseColor[c] - a.noiseColor[c]) * t;
+    for (int32_t o = 0; o < 2; o++) {
+        for (int32_t c = 0; c < 3; c++) a.noiseDir[o][c] += (b.noiseDir[o][c] - a.noiseDir[o][c]) * t;
+        // an octave off on one side (tile 0) keeps the other side's tile, so its pattern stays put
+        a.noiseTile[o] = a.noiseTile[o] <= 0.0f ? b.noiseTile[o] : b.noiseTile[o] <= 0.0f ? a.noiseTile[o] : a.noiseTile[o] + (b.noiseTile[o] - a.noiseTile[o]) * t;
+        a.noiseSpeed[o] += (b.noiseSpeed[o] - a.noiseSpeed[o]) * t;
+    }
 }
 
 void HD::LerpFogLayer(ForeverFogLayer& a, const ForeverFogLayer& b, float t) {
@@ -629,6 +792,7 @@ void HD::LerpFogLayer(ForeverFogLayer& a, const ForeverFogLayer& b, float t) {
     a.g += (b.g - a.g) * t;
     a.strength += (b.strength - a.strength) * t;
     a.exponent += (b.exponent - a.exponent) * t;
+    LerpFogNoise(a, b, t); // BRUIT1
 }
 
 float HD::ForeverIntensityAt(const LightRec* light, int32_t slot, float time) {
@@ -660,4 +824,92 @@ bool HD::ForeverGradingAt(const LightRec* light, int32_t slot, float time, int32
     *lutA = keys[index].lut;
     *lutB = keys[next].lut;
     return true;
+}
+
+// ZONESH (Claude 2026-12-06, lot H): For Ever's zone polygons on maps 0 and 1. Same test and same numbers as the
+// 3.3.5 client's Northrend zones (DayNight::FindAndAddZoneLight): the point in the client's map frame
+// (17066.666 - y, 17066.666 - x), CWorldMath::PointInPolygon, signed distance - 50, box widened by 50 yards.
+namespace {
+    struct ForeverZone {
+        int32_t map = 0, light = 0;
+        float zmin = 0.0f, zmax = 0.0f, minX = 0.0f, minY = 0.0f, maxX = 0.0f, maxY = 0.0f;
+        std::vector<C2Vector> points;
+    };
+    std::vector<ForeverZone> s_zones;
+    bool s_zonesLoaded = false;
+    const LightRec* s_zoneLights[5] = {};
+    float s_zoneWeights[5] = {};
+    int32_t s_zoneCount = 0;
+
+    void LoadZones() {
+        s_zonesLoaded = true;
+        FILE* file = OpenData("hd_forever_zones.txt");
+        if (!file) return;
+        std::vector<char> line(16384);
+        while (fgets(line.data(), static_cast<int>(line.size()), file)) {
+            if (line[0] != 'Z') continue;
+            char* p = line.data() + 1;
+            ForeverZone zone;
+            strtol(p, &p, 10); // For Ever's zone id (kept in the file for reading it)
+            zone.map = strtol(p, &p, 10);
+            zone.light = strtol(p, &p, 10);
+            zone.zmin = strtof(p, &p);
+            zone.zmax = strtof(p, &p);
+            const int32_t count = strtol(p, &p, 10);
+            if (count < 3 || count > 1000) continue;
+            zone.points.resize(count);
+            for (int32_t i = 0; i < count; i++) {
+                const float x = strtof(p, &p), y = strtof(p, &p);
+                C2Vector& point = zone.points[i];
+                point.x = -(y - 17066.666f);
+                point.y = -(x - 17066.666f);
+                if (i == 0 || point.x < zone.minX) zone.minX = point.x;
+                if (i == 0 || point.y < zone.minY) zone.minY = point.y;
+                if (i == 0 || point.x > zone.maxX) zone.maxX = point.x;
+                if (i == 0 || point.y > zone.maxY) zone.maxY = point.y;
+            }
+            zone.minX -= 50.0f; zone.minY -= 50.0f; zone.maxX += 50.0f; zone.maxY += 50.0f;
+            s_zones.push_back(std::move(zone));
+        }
+        fclose(file);
+    }
+}
+
+int32_t HD::ForeverZonesFind(int32_t mapId, float x, float y, float z, int32_t* lightIds, float* blends, int32_t max) {
+    if (!s_zonesLoaded) LoadZones();
+    const C2Vector point(-(y - 17066.666f), -(x - 17066.666f));
+    int32_t count = 0;
+    for (const ForeverZone& zone : s_zones) {
+        if (count >= max) break;
+        if (zone.map != mapId || z < zone.zmin || z > zone.zmax) continue;
+        if (zone.minX > point.x || point.y < zone.minY || zone.maxX < point.x || point.y > zone.maxY) continue;
+        float distance = 3.402823e38f;
+        if (CWorldMath::PointInPolygon(static_cast<int32_t>(zone.points.size()), zone.points.data(), point, &distance)) distance = -distance;
+        distance -= 50.0f;
+        if (distance < 0.0f) {
+            lightIds[count] = zone.light;
+            blends[count++] = -distance;
+        }
+    }
+    return count;
+}
+
+void HD::ForeverZonesSet(LightRec* const* lights, const float* blends, int32_t count) {
+    s_zoneCount = 0;
+    for (int32_t i = 0; i < count && s_zoneCount < 5; i++) {
+        if (!lights[i]) continue;
+        // DayNight::BlendZoneLight: fade = (100 - blend) x 0.01, weight 1 when fade <= 0, else 1 - fade (>= 0)
+        const float fade = (100.0f - blends[i]) * 0.0099999998f;
+        const float weight = fade <= 0.0f ? 1.0f : std::max(1.0f - fade, 0.0f);
+        s_zoneLights[s_zoneCount] = lights[i];
+        s_zoneWeights[s_zoneCount++] = weight;
+    }
+}
+
+int32_t HD::ForeverZonesHere(const LightRec** lights, float* weights) {
+    for (int32_t i = 0; i < s_zoneCount; i++) {
+        lights[i] = s_zoneLights[i];
+        weights[i] = s_zoneWeights[i];
+    }
+    return s_zoneCount;
 }

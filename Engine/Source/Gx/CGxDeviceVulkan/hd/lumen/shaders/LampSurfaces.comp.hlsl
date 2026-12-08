@@ -387,6 +387,21 @@ static const float kCubeBiasPerYard = 0.012;
 // blocks it (Lumenveil's InsideBody, LampShadow's): a unit in the movers' layer whose hit lies in that body is passed through.
 // Claude LV39 hdLvLampView 7: yards from the flame to the nearest texel that blocked this point's light (1e9 = none)
 static float gCubeBlocker = 1e9;
+// Claude CUBEFIN1 (29 nov 2026) : une lecture de la penombre des lampes, ponderee sur les 2 x 2 pixels de la face qui l'entourent (comme
+// la lecture nette plus bas et le sample_c bilineaire de For Ever). Avant, chaque lecture prenait le pixel le plus proche et le disque
+// etait centre sur un pixel entier : la penombre changeait par marches d'un pixel de la face ; sur le sol vu de biais depuis la lampe,
+// un pixel de la face couvre une longue bande qui part de la lampe, d'ou des lignes droites rayonnant de la lampe dans l'ombre.
+float CubeTapLit(float2 cell, float2 t, float size, float limit, float c, float d)
+{
+    float2 b = clamp(floor(t), 0, size - 2);
+    float2 f = saturate(t - b);
+    float4 lit;
+    lit.x = limit <= d / min(sLampCubes.Load(int3(cell + b, 0)).r - c, -1e-6) ? 1 : 0;
+    lit.y = limit <= d / min(sLampCubes.Load(int3(cell + b + float2(1, 0), 0)).r - c, -1e-6) ? 1 : 0;
+    lit.z = limit <= d / min(sLampCubes.Load(int3(cell + b + float2(0, 1), 0)).r - c, -1e-6) ? 1 : 0;
+    lit.w = limit <= d / min(sLampCubes.Load(int3(cell + b + float2(1, 1), 0)).r - c, -1e-6) ? 1 : 0;
+    return lerp(lerp(lit.x, lit.y, f.x), lerp(lit.z, lit.w, f.x), f.y);
+}
 float CubeShadow(float cube, float radius, float4 centre, float3 fromLamp, float3 normalWorld, uint movers, bool carrierBody, float sourceYards, float jitter)
 {
     gCubeBlocker = 1e9;
@@ -422,6 +437,38 @@ float CubeShadow(float cube, float radius, float4 centre, float3 fromLamp, float
     float2 texel = local * size - 0.5;
     float2 base = floor(texel);
     float2 f = texel - base;
+    // Claude LAMPEPCF1 (30 nov 2026, hdLvLampPcf, bit 32 de cLampSurfaces.w) : ombre douce des lampes en PCF fixe, sans bruit. 3 x 3
+    // lectures bilineaires (comparaison sur 2 x 2 pixels de la face, comme sample_c), toujours aux memes places (pas de 1,5 pixel de la
+    // face, poids en tente 1-2-1), sans recherche de bloqueur ni rotation par pixel : rien ne bouge avec la camera, rien ne grouille
+    // quand on avance. La couche des unites (movers) reste comme avant, multipliee.
+    [branch] if (sourceYards > 0 && (((uint)(cLampSurfaces.w + 0.5)) & 32u) != 0u)
+    {
+        float litPcf = 0;
+        [unroll] for (int pj = -1; pj <= 1; pj++)
+            [unroll] for (int pi = -1; pi <= 1; pi++)
+                litPcf += CubeTapLit(cell, texel + float2(pi, pj) * 1.5, size, limit, c, d) * ((pi == 0 ? 2 : 1) * (pj == 0 ? 2 : 1));
+        litPcf /= 16;
+        float litUnitsPcf = 1;
+        [branch] if ((movers >> face) & 1u)
+        {
+            litUnitsPcf = 0;
+            [unroll] for (int jj = 0; jj < 2; jj++)
+                [unroll] for (int ii = 0; ii < 2; ii++)
+                {
+                    float2 tp = clamp(base + float2(ii, jj), 0, size - 1);
+                    float moverZ = d / min(sMoverCubes.Load(int3(cell + tp, 0)).r - c, -1e-6);
+                    bool own = (carrierBody && InsideBody(centre.xyz + mul((float3x3)cViewToWorld, p * (moverZ / z)), cCarrierBase, cCarrierUp))
+                               || (centre.w < 0 && moverZ * length(p) / max(z, 1e-3) < cLampSurfaces.z);
+                    litUnitsPcf += (own || limit <= moverZ ? 1 : 0) * ((ii == 0 ? 1 - f.x : f.x) * (jj == 0 ? 1 - f.y : f.y));
+                }
+        }
+        [branch] if (litPcf < 0.999) // hdLvLampView 7 : la distance du bloqueur, lue au centre
+        {
+            float zc = d / min(sLampCubes.Load(int3(cell + clamp(floor(texel + 0.5), 0, size - 1), 0)).r - c, -1e-6);
+            gCubeBlocker = zc * length(p) / max(z, 1e-3);
+        }
+        return litPcf * litUnitsPcf;
+    }
     // Claude LV39: SOFT SHADOW of a round light of radius sourceYards (PCSS in the cube). 1. a blocker search: the centre texel and eight
     // more on a ring 4.7 % of the face away. 2. none: the hard lookup below (a far blocker's penumbra is under a texel). 3. else the
     // penumbra radius on the blockers' plane, sourceYards (z - zb) / z, in texels (a texel is 2 zb / size yards there), and the fraction
@@ -444,13 +491,38 @@ float CubeShadow(float cube, float radius, float4 centre, float3 fromLamp, float
             float zb = zSum / zCount;
             float rt = clamp(sourceYards * (z - zb) / (z * zb) * size * 0.5, 1, size * 0.11);
             float litSoft = 0;
+#ifdef HD_LAMP_SURFACE_OPT
+            // Claude ADAPT1 (27 nov 2026, identique a l'oeil) : 6 des 12 lectures d'abord (la plus proche du centre et les 5 du bord,
+            // tous les sens). Si elles disent toutes « eclaire » ou toutes « a l'ombre », le point prend 1 ou 0 sans les 12 ; sinon les
+            // 12 d'origine sont faites comme avant, dans le meme ordre (la penombre ne change pas). cLampSurfaces.w = hdLvLampAdapt.
+            bool decided = false;
+            [branch] if ((((uint)(cLampSurfaces.w + 0.5)) & 1u) != 0u) // Claude DEMI1: w = ADAPT1 (1) + passe demi (2) + remplissage (4)
+            {
+                float seen = 0;
+                [unroll] for (int k3 = 0; k3 < 6; k3++)
+                {
+                    int k2 = k3 == 0 ? 0 : 6 + k3;
+                    float2 o = float2(cos(k2 * 2.39996323 + jitter * 6.2831853), sin(k2 * 2.39996323 + jitter * 6.2831853)) * (rt * sqrt((k2 + 0.5) / 12));
+                    seen += CubeTapLit(cell, texel + o, size, limit, c, d); // Claude CUBEFIN1 (was the nearest texel of ctr + o)
+                }
+                [branch] if (seen == 0 || seen == 6)
+                {
+                    litSoft = seen / 6;
+                    decided = true;
+                }
+            }
+            [branch] if (!decided)
+            {
+#endif
             [unroll] for (int k2 = 0; k2 < 12; k2++)
             {
                 float2 o = float2(cos(k2 * 2.39996323 + jitter * 6.2831853), sin(k2 * 2.39996323 + jitter * 6.2831853)) * (rt * sqrt((k2 + 0.5) / 12));
-                float zz = d / min(sLampCubes.Load(int3(cell + floor(clamp(ctr + o, 0, size - 1) + 0.5), 0)).r - c, -1e-6);
-                litSoft += limit <= zz ? 1 : 0;
+                litSoft += CubeTapLit(cell, texel + o, size, limit, c, d); // Claude CUBEFIN1 (was the nearest texel of ctr + o)
             }
             litSoft /= 12;
+#ifdef HD_LAMP_SURFACE_OPT
+            }
+#endif
             float litUnits = 1;
             [branch] if ((movers >> face) & 1u)
             {
@@ -791,8 +863,160 @@ if (lane == 0)
     ListWrite(group.xy, 0, kept > kLampTileCapacity ? kLampTileEveryLamp : kept);
 }
 #else
+#ifdef HD_LAMP_SURFACE_OPT
+// Claude DEMI1, 27 nov 2026 (identique a l'oeil) : la passe demi (w & 2) calcule la lumiere des lampes du pixel (2x, 2y) et l'ecrit en
+// (x, y) d'une image libre a ce moment (celle du flou). Le remplissage (w & 4) reprend, pour chaque pixel, les quatre pixels calcules
+// autour de lui ponderes comme un agrandissement bilineaire, en ne gardant que ceux de la meme classe de surface, a la meme profondeur
+// (a 3 % pres) ; le relief fin (normales) est deja lisse par le flou des lampes qui suit. L'alpha (orientation au soleil) est toujours
+// celui du pixel (sa normale, la meme que LvPixel). Si aucun ne convient (bord d'un objet), le pixel est calcule en entier comme avant.
+[[vk::binding(16,0)]] Texture2D<float4> sLampHalf;
+float4 LampHalfNormal(float2 pixel, float3 surface)
+{
+    float4 normal = SurfaceNormal(pixel, surface);
+    if(LvConstants[14].x>0.5){float4 n=sNativeNormals.Load(int3((int2)pixel,0));float tag=abs(n.w);float decoded=(tag-.505)/.49*16-4;bool covered=n.w>.5&&(tag>=.999||(tag>=.505&&tag<=.995&&abs(decoded-clamp(log2(max(surface.z,.0625)),-4,12))<=.03));if(covered&&dot(n.xyz,n.xyz)>1e-8){float3 g=normalize(n.xyz);g=dot(g,surface)>0?-g:g;
+     uint ncls=((uint)round(sNativeMaterial.Load(int3((int2)pixel,0)).a*255))&31;
+     bool shapeOnly=LvConstants[14].y>2.5||(LvConstants[14].y>1.5&&ncls>=2&&ncls<=3);
+     if(!shapeOnly&&(LvConstants[14].y<=0.5||LvConstants[14].y>1.5||dot(g,normal.xyz)>0.5)){normal.xyz=g;}}}
+    return normal;
+}
+uint LampHalfClass(float2 pixel)
+{
+    return ((uint)round(sNativeMaterial.Load(int3((int2)pixel,0)).a*255))&31;
+}
+bool LampHalfFill(uint2 id, uint w, uint h, out float4 v)
+{
+    v = 0;
+    float2 pixel = ViewportOrigin() + float2(id) + 0.5;
+    float depth = SampleDepth(sDepth, pixel);
+    [branch] if (BeyondFarClip(depth))
+    {
+        v = float4(0, 0, 0, 1);
+        return true;
+    }
+    float z = LinearDepth(depth);
+    float4 normal = LampHalfNormal(pixel, ViewRayAtUnitDepth(pixel) * z);
+    uint cls = LampHalfClass(pixel);
+    uint2 hmax = (uint2(w, h) + 1u) / 2u - 1u;
+    float2 f = float2(id) * 0.5;
+    uint2 b = (uint2)floor(f);
+    float2 fw = f - float2(b);
+    float range = max(0.05, z * 0.03);
+    float3 acc = 0;
+    float tot = 0;
+    [unroll] for (uint k = 0; k < 4; k++)
+    {
+        uint2 o = uint2(k & 1u, k >> 1);
+        float bw = (o.x == 1u ? fw.x : 1 - fw.x) * (o.y == 1u ? fw.y : 1 - fw.y);
+        [branch] if (bw > 0)
+        {
+            uint2 hh = min(b + o, hmax);
+            float2 rp = ViewportOrigin() + float2(hh * 2u) + 0.5;
+            float rd = SampleDepth(sDepth, rp);
+            float4 hv = sLampHalf.Load(int3(hh, 0));
+            [branch] if (!BeyondFarClip(rd) && abs(LinearDepth(rd) - z) <= range && LampHalfClass(rp) == cls
+                && !(hv.a < 0 && (((uint)(cLampSurfaces.w + 0.5)) & 8u) != 0u)) // Claude TEMP1: a half pixel left without value
+            {
+                acc += hv.rgb * bw;
+                tot += bw;
+            }
+        }
+    }
+    if (tot <= 0)
+        return false;
+    v = float4(acc / tot, SunFacingCode(normal));
+    return true;
+}
+// Claude TEMP1, 27 nov 2026 (identique a l'oeil, hdLvLampTemporal) : la passe demi (w & 2, avec w & 8) ne calcule plus qu'un pixel
+// demi sur deux par image, en damier (la parite change a chaque image). La passe w & 16 ecrit l'historique de cette image (taille demi) :
+// les pixels frais tels quels, les autres repris de l'historique d'avant, reprojete avec la camera d'avant (meme classe, meme profondeur
+// a 3 % pres), garde entre le plus petit et le plus grand des quatre voisins frais de meme classe et profondeur (canal par canal) ;
+// sans historique valable, la moyenne de ces voisins ; sans voisin non plus, alpha -1 (le remplissage calcule alors le pixel en entier).
+// Alpha = la profondeur (demi-flottant, la classe n'y tient pas : la profondeur et les voisins suffisent). Le remplissage (w & 4, avec w & 8) lit cet historique a la place de l'image demi.
+[[vk::binding(17,0)]] Texture2D<float4> sLampHistory;
+#define cLampToPrevious float4x4(LvConstants[100],LvConstants[101],LvConstants[102],LvConstants[103])
+#define cLampTemporal LvConstants[104]
+float4 LampHalfTemporal(uint2 hc, uint2 hmax)
+{
+    float2 pixel = ViewportOrigin() + float2(hc * 2u) + 0.5;
+    float depth = SampleDepth(sDepth, pixel);
+    [branch] if (BeyondFarClip(depth))
+        return float4(0, 0, 0, -1);
+    float z = LinearDepth(depth);
+    uint cls = LampHalfClass(pixel);
+    float tag = z;
+    uint parity = (uint)(cLampTemporal.x + 0.5);
+    [branch] if (((hc.x + hc.y + parity) & 1u) == 0u)
+        return float4(sLampHalf.Load(int3(hc, 0)).rgb, tag);
+    float range = max(0.05, z * 0.03);
+    float3 lo = 1e30, hi = -1e30, acc = 0;
+    float count = 0;
+    [unroll] for (uint k = 0; k < 4; k++)
+    {
+        int2 q = int2(hc) + (k < 2u ? int2(int(k) * 2 - 1, 0) : int2(0, int(k) * 2 - 5));
+        [branch] if (all(q >= 0) && all(q <= int2(hmax)))
+        {
+            float2 qp = ViewportOrigin() + float2(q * 2) + 0.5;
+            float qd = SampleDepth(sDepth, qp);
+            [branch] if (!BeyondFarClip(qd) && abs(LinearDepth(qd) - z) <= range && LampHalfClass(qp) == cls)
+            {
+                float3 v = sLampHalf.Load(int3(q, 0)).rgb;
+                lo = min(lo, v); hi = max(hi, v); acc += v; count += 1;
+            }
+        }
+    }
+    float3 hist = 0;
+    float weight = 0;
+    [branch] if (cLampTemporal.y > 0.5)
+    {
+        float4 pc = mul(float4(ViewRayAtUnitDepth(pixel) * z, 1), cLampToPrevious);
+        [branch] if (pc.w > 1e-3)
+        {
+            float2 f = (NdcToPixel(pc.xy / pc.w) - ViewportOrigin() - 0.5) * 0.5;
+            int2 b = (int2)floor(f);
+            float2 fw = f - float2(b);
+            float prange = max(0.05, pc.w * 0.03);
+            [unroll] for (uint k = 0; k < 4; k++)
+            {
+                int2 o = int2(k & 1u, k >> 1);
+                int2 t = b + o;
+                float bw = (o.x == 1 ? fw.x : 1 - fw.x) * (o.y == 1 ? fw.y : 1 - fw.y);
+                [branch] if (bw > 0 && all(t >= 0) && all(t <= int2(hmax)))
+                {
+                    float4 hv = sLampHistory.Load(int3(t, 0));
+                    [branch] if (hv.a >= 0 && abs(hv.a - pc.w) <= prange)
+                    {
+                        hist += hv.rgb * bw;
+                        weight += bw;
+                    }
+                }
+            }
+        }
+    }
+    [branch] if (weight > 0.05)
+    {
+        float3 s = hist / weight;
+        if (count > 0) s = clamp(s, lo, hi);
+        return float4(s, tag);
+    }
+    [branch] if (count > 0)
+        return float4(acc / count, tag);
+    return float4(0, 0, 0, -1);
+}
+#endif
 [numthreads(8,8,1)] void CSMain(uint3 id : SV_DispatchThreadID) {
-uint w,h;LvOutput.GetDimensions(w,h);if(id.x>=w||id.y>=h)return;
+uint w,h;LvOutput.GetDimensions(w,h);
+#ifdef HD_LAMP_SURFACE_OPT
+uint lampMode=(uint)(cLampSurfaces.w+0.5); // Claude DEMI1 : une seule copie de LvPixel (pixel (2x, 2y) en passe demi)
+if((lampMode&16u)!=0u){if(id.x>=w||id.y>=h)return;LvOutput[id.xy]=LampHalfTemporal(id.xy,uint2(w,h)-1u);return;} // Claude TEMP1
+uint2 hp=id.xy;if((lampMode&10u)==10u)hp.x=hp.x*2u+((hp.y+(uint)(cLampTemporal.x+0.5))&1u); // Claude TEMP1 : le damier
+uint2 at=(lampMode&2u)!=0u?hp*2u:id.xy;
+if(at.x>=w||at.y>=h)return;
+float4 filled;
+if((lampMode&6u)==4u&&LampHalfFill(id.xy,w,h,filled)){LvOutput[id.xy]=filled;return;}
+LvOutput[(lampMode&2u)!=0u?hp:id.xy]=LvPixel(float2(at));
+#else
+if(id.x>=w||id.y>=h)return;
 LvOutput[id.xy]=LvPixel(float2(id.xy));
+#endif
 }
 #endif

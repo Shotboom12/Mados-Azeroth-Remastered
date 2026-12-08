@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <array>
 #include <vector>
 
 namespace HD::Lumen::Source {
@@ -17,6 +18,8 @@ struct LampMap
     std::vector<lampfile::Cell> cells;
     std::vector<lampfile::Lamp> lamps;
     std::vector<lampfile::Window> windows;
+    // Claude LAMPE2: the catalogue colours before the first native (For Ever) colour, to give them back (RestoreNativeColours)
+    std::vector<std::array<float,3>> lampColours, windowColours;
 };
 
 class LampCatalog
@@ -26,6 +29,7 @@ public:
     bool Parse(const void* bytes, size_t size, const char* source);
     void Clear();
     bool SetNativeColour(int mapId,uint32_t index,const float* rgb,bool window=false);
+    void RestoreNativeColours(); // Claude LAMPE2: every colour back to the catalogue's own
     bool Loaded() const { return !m_maps.empty(); }
     unsigned Version() const { return m_version; }
     const LampMap* Map(int mapId) const;

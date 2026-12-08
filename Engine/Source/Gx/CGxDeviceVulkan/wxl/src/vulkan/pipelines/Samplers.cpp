@@ -94,7 +94,8 @@ namespace wxlvk::vk::pipelines::detail
                                         : VK_SAMPLER_MIPMAP_MODE_NEAREST;
         info.minLod     = 0.0f;
         info.maxLod     = noMip ? 0.0f : VK_LOD_CLAMP_NONE;
-        info.mipLodBias = world && !noMip ? s.worldBias : 0.0f;
+        // Claude DLSSC1: the level carried by the key (SetWorldMipBias); level 0 is the native image's bias.
+        info.mipLodBias = world && !noMip ? s.worldBiasLevels[(key & kSamplerBiasMask) >> kSamplerBiasShift] : 0.0f;
 
         info.addressModeU = wrapU ? VK_SAMPLER_ADDRESS_MODE_REPEAT : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         info.addressModeV = wrapV ? VK_SAMPLER_ADDRESS_MODE_REPEAT : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -129,7 +130,7 @@ namespace wxlvk::vk::pipelines::detail
         wxl::ScriptMgr::Log(WXL_LOG_DEBUG,
                             "vulkan: pipelines: sampler #%u for flags 0x%04X%s: filter %u -> %s/%s, "
                             "mip %s, anisotropy %u%s, LOD bias %+.2f, wrap %s/%s",
-                            s.samplerCount, key & ~kSamplerWorldBit, world ? " (world)" : "", filter,
+                            s.samplerCount, key & ~(kSamplerWorldBit | kSamplerBiasMask), world ? " (world)" : "", filter,
                             linear ? "LINEAR" : "NEAREST", linear ? "LINEAR" : "NEAREST",
                             noMip ? "none (maxLod 0)" : (filter >= 4 ? "LINEAR" : "NEAREST"),
                             aniso > 1 ? aniso : 1u,

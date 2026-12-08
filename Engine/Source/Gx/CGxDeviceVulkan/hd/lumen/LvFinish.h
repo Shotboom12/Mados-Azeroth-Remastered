@@ -25,10 +25,10 @@ private:Gpu*g_=nullptr;SpellStage stage_;Target scene_,now_,depth_;VkRect2D view
 };
 struct CompositeSettings {bool surfaces=false,fog=false,halos=false;float lampGain=1;float lampView=0;}; // Claude LV11: lampView = hdLvLampView
 class Composite {
-public:bool Init(Gpu&g){g_=&g;return true;}bool Resize(uint32_t w,uint32_t h);
- bool Record(const WXL_VkStageContext&,const Uniforms&,const WXL_VkGBuffer*,Texture lamps,Texture fog,Texture halos,VkExtent2D lowExtent,CompositeSettings);
- void Shutdown();
-private:Gpu*g_=nullptr;Target scene_;
+public:bool Init(Gpu&g){g_=&g;return true;}bool Resize(uint32_t w,uint32_t h){w_=w;h_=h;return g_!=nullptr;} /* Claude COMPO1: no scene copy any more, only the size it must match */
+ bool Record(const WXL_VkStageContext&,const Uniforms&,const WXL_VkGBuffer*,Texture lamps,Texture fog,Texture halos,VkExtent2D lowExtent,CompositeSettings,VkExtent2D fogExtent={},uint32_t fogScale=0,float bankLight=1); /* Claude BANCSOMBRE: bankLight = the banks' light factor (menu /ombre) */ // Claude BANC2: fogScale > 0 = the fog on its own grid (SceneCompositeBanks)
+ bool SplitReady()const; // Claude BANC2
+private:Gpu*g_=nullptr;uint32_t w_=0,h_=0;
 };
 // Builds the shared source c0..8 registers from a validated native D3D projection/viewport.
 bool ValidNativeGBuffer(const WXL_VkStageContext&,const WXL_VkGBuffer&);

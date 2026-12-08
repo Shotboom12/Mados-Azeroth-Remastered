@@ -8429,7 +8429,7 @@ bool CM2Model::HdGpuAnimRecord(const uint16_t* batches, uint32_t count, std::vec
 }
 
 bool CM2Model::HdGpuFixedBatches(uint16_t* batches, uint8_t* textured, CTexture** textures, uint16_t* influences, uint32_t max,
-                                 uint32_t& count, uint16_t* bones) const {
+                                 uint32_t& count, uint16_t* bones, uint16_t* rigidBones) const {
     count = 0;
     g_hdGpuFixedReason = 0;
     const CM2Shared* shared = this->m_shared;
@@ -8446,6 +8446,22 @@ bool CM2Model::HdGpuFixedBatches(uint16_t* batches, uint8_t* textured, CTexture*
     // Bone 0 is world * view in AnimateSM, and in the full Animate when it has no parent, no animation and no billboard.
     const M2CompBone& bone0 = data->m_bones[0];
     if (!bones && (bone0.m_parentIndex != 0xFFFF || ((bone0.m_flags | this->m_bones[0].m_flags) & (0x280 | 0x78)) || this->m_bones[0].m_proceduralTransform)) { g_hdGpuFixedReason = 6; return false; }
+    // Claude RIGIDE1 (27 nov 2026): the bones rigid with bone 0. In AnimateMT a bone without 0x280 (no animation, no
+    // procedural transform) and without 0x78 (no billboard) takes its parent's matrix as it is (m_matrixF4 = bone 0's
+    // when it has no parent; flags 7 under a parent would rebuild it). Max saw it: the trees of Duskwood have 2-3 such
+    // bones, and were left to the CPU only because a section was bound to bone 1.
+    auto rigid = [this, data](uint16_t b) {
+        if (b >= data->m_bones.m_count) return false;
+        for (uint32_t guard = 0; guard <= data->m_bones.m_count; ++guard) {
+            const M2CompBone& bd = data->m_bones[b];
+            const uint32_t flags = bd.m_flags | this->m_bones[b].m_flags;
+            if ((flags & (0x280 | 0x78)) || this->m_bones[b].m_proceduralTransform) return false;
+            if (bd.m_parentIndex == 0xFFFF) return true;
+            if ((flags & 7) || bd.m_parentIndex >= b) return false;
+            b = bd.m_parentIndex;
+        }
+        return false;
+    };
     // AnimateSM animates the colour alphas and texture weights under these tests. Claude voie B (23 nov 2026): a moving
     // track is accepted when the batch choice it feeds (alpha >= 0.55) can never change: the range of every value it can
     // take (its keys in every sequence, linear in between, 1 where a sequence has none, the blend of two sequences staying
@@ -8500,8 +8516,12 @@ bool CM2Model::HdGpuFixedBatches(uint16_t* batches, uint8_t* textured, CTexture*
         const M2SkinSection* section = &shared->m_skinSections[batch->m_skinSectionIndex];
         if (bones ? section->m_boneCount < 1 || section->m_boneCount > 75 || section->m_boneInfluences < 1
                     || uint32_t(section->m_boneComboIndex) + section->m_boneCount > data->m_boneCombos.m_count
-                  : section->m_boneCount != 1 || section->m_boneInfluences < 1 || section->m_boneComboIndex >= data->m_boneCombos.m_count
-                    || data->m_boneCombos[section->m_boneComboIndex] != 0)
+                  : section->m_boneCount < 1 || section->m_boneCount > 75 || section->m_boneInfluences < 1
+                    || uint32_t(section->m_boneComboIndex) + section->m_boneCount > data->m_boneCombos.m_count
+                    || (section->m_boneCount > 1 && !rigidBones)
+                    || [&] { for (uint32_t k = 0; k < section->m_boneCount; k++)
+                                 if (!rigid(data->m_boneCombos[section->m_boneComboIndex + k])) return true;
+                             return false; }())
             { g_hdGpuFixedReason = 9; return false; }
         CTexture* texture = nullptr;
         if (material->m_blendMode) {
@@ -8515,6 +8535,7 @@ bool CM2Model::HdGpuFixedBatches(uint16_t* batches, uint8_t* textured, CTexture*
         textures[count] = texture;
         influences[count] = section->m_boneInfluences;
         if (bones) bones[count] = section->m_boneCount;
+        if (rigidBones) rigidBones[count] = section->m_boneCount;
         ++count;
     }
     return true;

@@ -20,15 +20,15 @@ CVar* Var(const char* name,const char* help,const char* value,uint32_t flags=1){
 void Register(){
  if(want)return;
  want=Var("hdDLSS","HD: NVIDIA DLSS Super Resolution instead of the FSR upscaler, 0 off (default) / 1 on; FSR frame generation stays independent","0");
- preset=Var("hdDLSSPreset","HD: DLSS render preset, 0 NVIDIA default / 10 J / 11 K / 12 L / 13 M","0");
- sharp=Var("hdDLSSSharpness","HD: sharpening after DLSS 0..2, 0 none / 1 FSR's maximum (default) / up to 2 reinforced","1");
+ preset=Var("hdDLSSPreset","HD: DLSS render preset, 0 each mode its own (K DLAA/Quality/Balanced, M Performance, L Ultra Performance; Claude DLSSC1) / 10 J / 11 K / 12 L / 13 M for every mode","0");
+ sharp=Var("hdDLSSSharpness","HD: sharpening after DLSS 0..2, 0 none (default since DLSSC1: the transformer models need none) / 1 FSR's maximum / up to 2 reinforced","0");
  flip=Var("hdDLSSJitterFlip","HD: DLSS jitter sign inverted (diagnostic, not archived)","0",0);
  logLevel=Var("hdDLSSLog","HD: NVIDIA NGX messages in the journal, 0 off / 1 on (default) / 2 verbose; read when DLSS starts","1");
  info=Var("hdDLSSInfo","HD: applied DLSS status (not archived)","desactive",0);
 }
 bool Requested(){return want&&want->m_intValue!=0;}
 uint32_t Preset(){return preset?uint32_t(std::clamp(preset->m_intValue,0,15)):0u;}
-float Sharpness(){const float v=sharp?sharp->m_floatValue:1.f;return std::isfinite(v)?std::clamp(v,0.f,2.f):1.f;}
+float Sharpness(){const float v=sharp?sharp->m_floatValue:0.f;return std::isfinite(v)?std::clamp(v,0.f,2.f):0.f;} // Claude DLSSC1: 0 by default
 bool JitterFlip(){return flip&&flip->m_intValue!=0;}
 uint32_t LogLevel(){return logLevel?uint32_t(std::clamp(logLevel->m_intValue,0,2)):1u;}
 void Publish(const char* text){

@@ -13,7 +13,48 @@
 // marched. (2) A facet fully turned away from the sun ends at the back-face value, which is never above a marched
 // result (that result is mix(1,s,strength) with s>=0, so >= 1-strength), so the march is skipped there too.
 // (3) The own-plane test is only worked out for a sample that would otherwise be a hit.
-void main(){ivec2 px=ivec2(gl_GlobalInvocationID.xy);if(any(greaterThanEqual(px,imageSize(contactTarget))))return;
+#ifdef HD_SUN_CONTACT_OPT
+// Claude DEMI1, 27 nov 2026 (identique a l'oeil) : la passe demi (bit 29 de flags.x) calcule le soleil (PCSS) d'un pixel sur quatre,
+// le pixel (2x, 2y), et l'ecrit avec son genre (0 ciel, .25 herbe sur le sol, .5 herbe libre, .75 surface, 1 surface d'interieur) en
+// (x, y) de l'image libre a ce moment (celle du flou). La passe pleine (bit 30) reprend pour chaque pixel les quatre pixels calcules
+// autour de lui, ponderes comme un agrandissement bilineaire, en ne gardant que ceux du meme genre et a la meme profondeur
+// (a 3 % pres) ; si aucun ne convient (bord d'un objet, branche fine), le pixel est calcule en entier comme avant. Un pixel (2x, 2y)
+// reprend sa propre valeur. Le rayon de contact reste en pleine resolution.
+bool halfSun(ivec2 px,float z,float code,out float s){
+ ivec2 hmax=(imageSize(contactTarget)+1)/2-1;vec2 f=vec2(px)*.5;ivec2 b=ivec2(floor(f));vec2 w=f-vec2(b);
+ float range=max(.05,z*.03),acc=0,tot=0;s=1;
+ // Claude DEMI2, 29 nov 2026 (hdSunHalfPente, bit 31 de flags.x) : sur le sol vu de biais au loin, deux rangees voisines different de plus
+ // de 3 % en profondeur ; une rangee sur deux etait prise pour un bord d'objet et calculee en entier, l'autre agrandie : dans la penombre
+ // les deux ne donnent pas tout a fait la meme valeur, d'ou de fines lignes horizontales qui scintillent quand la camera tourne. La
+ // tolerance suit maintenant la pente de la surface (le plus petit des deux ecarts de chaque cote, plafonne a 8 % : une branche fine,
+ // dont les deux cotes sautent, reste un bord), multipliee par la distance en pixels jusqu'au pixel calcule.
+ vec2 slope=vec2(0);
+ if((pc.flags.x&0x80000000u)!=0u){float l=linearDepth(px-ivec2(1,0)),r=linearDepth(px+ivec2(1,0)),u=linearDepth(px-ivec2(0,1)),dn=linearDepth(px+ivec2(0,1));
+  slope=min(vec2(min(abs(r-z),abs(z-l)),min(abs(dn-z),abs(z-u))),vec2(z*.08));}
+ // Claude DEMI4, 29 nov 2026 (hdSunHalfFlou, bit 27 de flags.x) : le bruit de rotation de la passe demi a la taille d'un pixel demi,
+ // soit 2 pixels d'ecran ; le flou d'ecran (5 pixels, fait pour un bruit d'un pixel) le laisse en grain et en rayures. L'agrandissement
+ // lit donc 4 x 4 pixels demi, ponderes en tente sur 4 pixels d'ecran de chaque cote (un flou d'un pixel demi en plus du bilineaire),
+ // avec les memes tests de genre et de profondeur : le bruit est lisse a sa propre taille, les bords d'objets ne bavent pas.
+ if((pc.flags.x&0x08000000u)!=0u){
+  [[unroll]] for(int j=-1;j<=2;++j)[[unroll]] for(int i=-1;i<=2;++i){ivec2 h=clamp(b+ivec2(i,j),ivec2(0),hmax);vec2 dp=vec2(h*2-px);
+   float bw=max(0.0,1.0-abs(dp.x)*.25)*max(0.0,1.0-abs(dp.y)*.25);if(bw<=0)continue;
+   vec4 t=texelFetch(contactSource,h,0);if(abs(t.g-code)>.01)continue;
+   float d=linearDepth(h*2);if(abs(d-z)>range+1.5*dot(abs(dp),slope))continue;acc+=t.r*bw;tot+=bw;}
+  if(tot<=0)return false;s=acc/tot;return true;}
+ [[unroll]] for(int k=0;k<4;++k){ivec2 o=ivec2(k&1,k>>1);float bw=(o.x==1?w.x:1-w.x)*(o.y==1?w.y:1-w.y);if(bw<=0)continue;
+  ivec2 h=min(b+o,hmax);vec4 t=texelFetch(contactSource,h,0);if(abs(t.g-code)>.01)continue;
+  float d=linearDepth(h*2);if(abs(d-z)>range+1.5*dot(abs(vec2(h*2-px)),slope))continue;acc+=t.r*bw;tot+=bw;}
+ if(tot<=0)return false;s=acc/tot;return true;}
+#endif
+void main(){
+#ifdef HD_SUN_CONTACT_OPT
+ const bool halfPass=(pc.flags.x&0x20000000u)!=0u,useHalf=(pc.flags.x&0x40000000u)!=0u;
+ ivec2 hp=ivec2(gl_GlobalInvocationID.xy);if(halfPass&&(pc.flags.x&0x10000000u)!=0u)hp.x=hp.x*2+((hp.y+int(c.temporal.x))&1); // Claude TEMP1: one half pixel in two (checkerboard), the others by HdSunTemporal
+ ivec2 px=halfPass?hp*2:hp;
+#else
+ ivec2 px=ivec2(gl_GlobalInvocationID.xy);
+#endif
+ if(any(greaterThanEqual(px,imageSize(contactTarget))))return;
  float z=linearDepth(px),v=1;
  // HD (Claude) RM7 diag, 9 nov 2026: hdSunDebug 8 terrainAt (black = terrain), 9 class 1 alone (black), 10 class/5 (grey),
  // 11 depth tag matching alone (black). Written raw, shown by the apply pass like view 2.
@@ -26,7 +67,15 @@ void main(){ivec2 px=ivec2(gl_GlobalInvocationID.xy);if(any(greaterThanEqual(px,
  vec4 lo=vec4(0),hi=vec4(0);bool over=false,loose=false;
  if(z>0){lo=texelFetch(lowEndpoint,px,0);hi=texelFetch(highEndpoint,px,0);over=overRecord(px,lo,hi,z);loose=!over&&looseGrass(px,lo,hi,z);}
  // HD (Claude) SH3: rotation of the PCSS taps for this pixel (interleaved gradient noise)
- {float a=6.2831853*fract(52.9829189*fract(dot(vec2(px),vec2(.06711056,.00583715))));sunRot=vec2(cos(a),sin(a));}
+ vec2 np=vec2(px);
+#ifdef HD_SUN_CONTACT_OPT
+ // Claude DEMI3, 29 nov 2026 (hdSunHalfBruit, bit 31 de flags.x dans la passe demi) : la passe demi ne calcule que les pixels pairs
+ // (2x, 2y) ; le bruit lu a ces coordonnees paires n'est plus un bruit fin mais des rayures en biais regulieres, que le flou ne peut
+ // pas effacer et que l'agrandissement etale : les fines lignes sur les pierres a l'ombre. Le bruit est lu sur la grille demi (hp),
+ // ou il redevient un bruit fin.
+ if(halfPass&&(pc.flags.x&0x80000000u)!=0u)np=vec2(hp);
+#endif
+ {float a=6.2831853*fract(52.9829189*fract(dot(np,vec2(.06711056,.00583715))));sunRot=vec2(cos(a),sin(a));}
  float ray=1,back=1; // HD (Claude) SH3: the contact ray and the back-face rule kept apart (v = their min, as before)
 #ifdef HD_SUN_CONTACT_OPT
  // GPT: evaluate the regular receiver before contact. Below the lower blend
@@ -37,7 +86,11 @@ void main(){ivec2 px=ivec2(gl_GlobalInvocationID.xy);if(any(greaterThanEqual(px,
   vec2 uv=(vec2(px)+.5)*c.screen.xy;
   p=pointAt(uv,z);n=normalAt(px,p);L=normalize(c.sun.xyz);
   float nl=dot(n,L);
-  receiverSun=visibility(p+n*(c.settings.y+1.5*(1.0-smoothstep(.05,.35,nl))),lo.a<0,n,z);
+  // Claude FENORM1 (29 nov 2026), mode PCF For Ever (bit 8 de pc.flags.z) : le decalage par la normale du shadowmask de For Ever, mot
+  // pour mot : N * ((max(1 - |N.L|, 0) + z * 0,1) * 0,1). Le notre (SH4) montait le point jusqu'a 1,5 yd au-dessus du sol quand le
+  // soleil est bas (N.L < 0,35, le soir) : les ombres des petits objets disparaissaient et les bords glissaient de plusieurs yards.
+  vec3 sunP=(pc.flags.z&8u)!=0u?p+n*((max(1.0-abs(nl),0.0)+z*.1)*.1):p+n*(c.settings.y+1.5*(1.0-smoothstep(.05,.35,nl)));
+  if(!(useHalf&&halfSun(px,z,lo.a<0?1.0:.75,receiverSun)))receiverSun=visibility(sunP,lo.a<0,n,z);
  }
  if(z>0&&pc.flags.w!=0u&&!over&&!loose){
 #else
@@ -64,7 +117,7 @@ void main(){ivec2 px=ivec2(gl_GlobalInvocationID.xy);if(any(greaterThanEqual(px,
   vec3 a=p+n*c.settings.y+L*c.contact.y,b=a+L*c.sun.w;
   if(!fullBack&&a.z>0&&b.z>0
 #ifdef HD_SUN_CONTACT_OPT
-     &&!(receiverSun<=.6)
+     &&!(receiverSun<=.6)&&!halfPass
 #endif
   ){vec2 from=project(a),to=project(b),span=(to-from)/c.screen.xy;int steps=clamp(int(ceil(max(abs(span.x),abs(span.y)))),1,64);
    for(int i=1;i<=steps;++i){float t=float(i)/steps;vec2 at=mix(from,to,t);if(any(lessThan(at,c.rect.xy))||any(greaterThan(at,c.rect.xy+1/c.rect.zw)))break;
@@ -87,9 +140,17 @@ void main(){ivec2 px=ivec2(gl_GlobalInvocationID.xy);if(any(greaterThanEqual(px,
  }
  float sun=1;if(z>0){vec2 uv=(vec2(px)+.5)*c.screen.xy;
   // HD: the grass takes the sun of the ground behind it, so it fades into the ground's shadow
-  if(over){vec4 nr=texelFetch(sceneNormal,px,0);vec3 n=dot(nr.xyz,nr.xyz)>.25?normalize(nr.xyz):vec3(0,0,-1);v=1;float rz=recordDepth(px);sun=visibility(pointAt(uv,rz)+n*c.settings.y,lo.a<0,n,rz);}
+  if(over){vec4 nr=texelFetch(sceneNormal,px,0);vec3 n=dot(nr.xyz,nr.xyz)>.25?normalize(nr.xyz):vec3(0,0,-1);v=1;float rz=recordDepth(px);
+#ifdef HD_SUN_CONTACT_OPT
+   if(!(useHalf&&halfSun(px,z,.25,sun)))
+#endif
+   sun=visibility(pointAt(uv,rz)+n*c.settings.y,lo.a<0,n,rz);}
   // (moved a yard towards the sun, out of its own tuft's shadow)
-  else if(loose){v=1;sun=visibility(pointAt(uv,z)+normalize(c.sun.xyz),false,vec3(0),z);}
+  else if(loose){v=1;
+#ifdef HD_SUN_CONTACT_OPT
+   if(!(useHalf&&halfSun(px,z,.5,sun)))
+#endif
+   sun=visibility(pointAt(uv,z)+normalize(c.sun.xyz),false,vec3(0),z);}
   else{
 #ifdef HD_SUN_CONTACT_OPT
    sun=receiverSun;
@@ -105,4 +166,7 @@ void main(){ivec2 px=ivec2(gl_GlobalInvocationID.xy);if(any(greaterThanEqual(px,
    // its soft penumbra wins over the contact ray, which only knows hit or miss and cut the start of the hill's shadow with a
    // hard edge. Where the map sees nothing (sun ~1: grass, small details), the contact ray works as before.
    ray=mix(ray,1.0,1.0-smoothstep(.6,.95,sun));v=min(ray,back);}}
+#ifdef HD_SUN_CONTACT_OPT
+ if(halfPass){imageStore(contactTarget,hp,vec4(sun,z<=0?0.0:over?.25:loose?.5:lo.a<0?1.0:.75,0,1));return;} // Claude DEMI1
+#endif
  imageStore(contactTarget,px,vec4(v,sun,sun,1));}

@@ -2,6 +2,7 @@
 // HD: Vulkan AO port. Original equations/constants: WoW/Source/WorldClient/HD/HdAO.cpp.
 #include "HdVulkanShadows.h"
 #include "HdPassTimer.h" // HD (Claude) lot D1
+#include "HdVulkanAO.h" // Claude AOAMB1: the AO put in by the apply pass
 #include <cstring>
 #include <new>
 #include <cstdio>
@@ -36,8 +37,9 @@ namespace {
 #include "shaders/shadows/HdSunTiles.spv.h" // Claude SOLMM1
 #include "shaders/shadows/HdSunBlurFast.spv.h" // Claude OMBRE1
 #include "shaders/shadows/HdSunApplyFused.spv.h"
+#include "shaders/shadows/HdSunTemporal.spv.h" // Claude TEMP1
 PassTimer::Timer s_passTimer; // HD (Claude) lot D1: GPU time of each sun shadow pass, measure only (hdGpuPasses)
-constexpr uint32_t MaxSlots = 8, PassCount = 4;
+constexpr uint32_t MaxSlots = 8, PassCount = 6; // Claude DEMI1: set 4 = the half pass; Claude TEMP1: set 5 = the temporal fill
 }
 struct Effect::Impl {
     const WXL_VkRenderApi* api = nullptr;
@@ -47,7 +49,7 @@ struct Effect::Impl {
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkSampler sampler = VK_NULL_HANDLE;
-    VkPipeline pipeline[8]{}; // Claude OMBRE1: [6] the fast blur, [7] the vertical blur and the apply pass in one; Claude LAT1: [5] = the GPU1 pass without LAT1 (hdSunContactOpt 4, A/B bench)
+    VkPipeline pipeline[9]{}; // Claude TEMP1: [8] the temporal fill of the half pass; // Claude OMBRE1: [6] the fast blur, [7] the vertical blur and the apply pass in one; Claude LAT1: [5] = the GPU1 pass without LAT1 (hdSunContactOpt 4, A/B bench)
     struct Slot {
         void* handles[2]{};
         WXL_VkImageInfo images[2]{};
@@ -72,6 +74,8 @@ struct Effect::Impl {
     VkDescriptorPool tilePool = VK_NULL_HANDLE;
     VkPipeline tilePipeline = VK_NULL_HANDLE;
     void* dummyHandle = nullptr;WXL_VkImageInfo dummy{};bool dummyReady=false;
+    // Claude TEMP1: the half pass's history (sun, kind, depth), two images that swap every frame, kept across the slots.
+    void* histHandle[2]{};WXL_VkImageInfo hist[2]{};uint32_t histW=0,histH=0;bool havePrev=false;uint64_t prevSerial=0;float prevViewProj[16]{},prevJitter[2]{};
 #define AO_FUNCTIONS(X) \
     X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) X(CreatePipelineLayout) X(DestroyPipelineLayout) \
     X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
@@ -108,20 +112,20 @@ struct Effect::Impl {
 // run on the same frame, before the blur; the compare pass counts the pixels that differ in any channel, bit for bit.
 // One line every 120 compared frames in Logs\preuve-contact.txt.
 // hdSunContactOpt 3 is the control: the original against itself (must give 0, or the proof itself is not reliable).
-static uint64_t s_proofFrames=0,s_proofPixels=0,s_proofDiffer=0,s_proofBadFrames=0,s_proofContactOff=0,s_proofR=0,s_proofG=0;
+static uint64_t s_proofFrames=0,s_proofPixels=0,s_proofDiffer=0,s_proofBadFrames=0,s_proofContactOff=0,s_proofR=0,s_proofG=0,s_proofOver1=0,s_proofOver8=0;static float s_proofMax=0.f; // Claude ADAPT1: size of the sun differences
 static uint32_t s_proofMode=0;
 static void ProofResult(const uint32_t* count,uint64_t pixels,bool contact,uint32_t mode){
- if(mode!=s_proofMode){s_proofMode=mode;s_proofFrames=s_proofPixels=s_proofDiffer=s_proofBadFrames=s_proofContactOff=s_proofR=s_proofG=0;}
+ if(mode!=s_proofMode){s_proofMode=mode;s_proofFrames=s_proofPixels=s_proofDiffer=s_proofBadFrames=s_proofContactOff=s_proofR=s_proofG=s_proofOver1=s_proofOver8=0;s_proofMax=0.f;}
  const uint32_t differ=count[0];
- ++s_proofFrames;s_proofPixels+=pixels;s_proofDiffer+=differ;s_proofR+=count[1];s_proofG+=count[2];if(differ)++s_proofBadFrames;if(!contact)++s_proofContactOff;
+ ++s_proofFrames;s_proofPixels+=pixels;s_proofDiffer+=differ;s_proofR+=count[1];s_proofG+=count[2];s_proofOver1+=count[4];s_proofOver8+=count[5];{float m;std::memcpy(&m,&count[3],4);s_proofMax=std::max(s_proofMax,m);}if(differ)++s_proofBadFrames;if(!contact)++s_proofContactOff;
  if(s_proofFrames%120u)return;
  CVar* t=CVar::LookupRegistered("hdTime");
  if(std::FILE* f=std::fopen("Logs\\preuve-contact.txt","a")){
-  std::fprintf(f,"PREUVE GPU1 %s (hdTime %.1f) : %llu images comparees, %llu pixels compares, %llu pixels differents (contact %llu, soleil %llu), %llu images avec difference%s\n",
-   s_proofMode==3?"TEMOIN original contre original":(s_proofMode==5?"LAT1 contre GPU1 (avant LAT1)":"contact optimise contre original"), // Claude LAT1: 5
+  std::fprintf(f,"PREUVE GPU1 %s (hdTime %.1f) : %llu images comparees, %llu pixels compares, %llu pixels differents (contact %llu, soleil %llu), %llu images avec difference ; soleil : ecart max %.4f, %llu pixels a plus de 1/255, %llu a plus de 8/255%s\n",
+   s_proofMode==3?"TEMOIN original contre original":(s_proofMode==5?"LAT1 contre GPU1 (avant LAT1)":(s_proofMode==6?"ADAPT1 contre optimise sans ADAPT1":(s_proofMode==7?"DEMI1 contre pleine resolution":"contact optimise contre original"))), // Claude LAT1: 5, ADAPT1: 6
    t?double(t->m_floatValue):-99.0,static_cast<unsigned long long>(s_proofFrames),static_cast<unsigned long long>(s_proofPixels),
    static_cast<unsigned long long>(s_proofDiffer),static_cast<unsigned long long>(s_proofR),static_cast<unsigned long long>(s_proofG),
-   static_cast<unsigned long long>(s_proofBadFrames),s_proofContactOff?" (ATTENTION : hdSunContact 0 sur une partie des images)":"");
+   static_cast<unsigned long long>(s_proofBadFrames),double(s_proofMax),static_cast<unsigned long long>(s_proofOver1),static_cast<unsigned long long>(s_proofOver8),s_proofContactOff?" (ATTENTION : hdSunContact 0 sur une partie des images)":"");
   std::fclose(f);}
 }
 bool Effect::Init(const WXL_VkRenderApi* api) {
@@ -144,24 +148,24 @@ bool Effect::Init(const WXL_VkRenderApi* api) {
     VkFormatProperties format{};formats(s->device.physicalDevice,VK_FORMAT_R8G8B8A8_UNORM,&format);
     constexpr auto required=VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
     if((format.optimalTilingFeatures&required)!=required) return fail("RGBA8 storage/sample format unavailable");
-    std::array<VkDescriptorSetLayoutBinding,20> bindings{}; // HD (Claude) RM6: binding 13 = G-buffer albedo (class: terrain); Claude SOLMM1: 15..19 = the bands' dilated tiles
-    for(uint32_t i=0;i<20;++i) {
+    std::array<VkDescriptorSetLayoutBinding,22> bindings{}; // HD (Claude) RM6: binding 13 = G-buffer albedo (class: terrain); Claude SOLMM1: 15..19 = the bands' dilated tiles
+    for(uint32_t i=0;i<22;++i) {
         bindings[i].binding=i;bindings[i].descriptorCount=1;bindings[i].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;
         bindings[i].descriptorType=(i<10||i==13)?VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:(i<12?VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
     }
     bindings[14].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; // Claude GPU1: the proof's count (written only in hdSunContactOpt 2)
-    for(uint32_t i=15;i<20;++i)bindings[i].descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; // Claude SOLMM1
+    for(uint32_t i=15;i<22;++i)bindings[i].descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; // Claude SOLMM1; Claude AOAMB1: 20, 21 = the AO and its depths
     VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    sl.bindingCount=20;sl.pBindings=bindings.data();
+    sl.bindingCount=22;sl.pBindings=bindings.data();
     if(s->CreateDescriptorSetLayout(s->device.device,&sl,nullptr,&s->setLayout)!=VK_SUCCESS) return fail("descriptor layout");
     VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT,0,16};
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pl.setLayoutCount=1;pl.pSetLayouts=&s->setLayout;pl.pushConstantRangeCount=1;pl.pPushConstantRanges=&push;
     if(s->CreatePipelineLayout(s->device.device,&pl,nullptr,&s->pipelineLayout)!=VK_SUCCESS) return fail("pipeline layout");
-    const uint32_t* code[]={kHdSunContact,kHdSunBlur,kHdSunApply,kHdSunContactOptimized,kHdSunContactCompare,kHdSunContactGpu1,kHdSunBlurFast,kHdSunApplyFused};
+    const uint32_t* code[]={kHdSunContact,kHdSunBlur,kHdSunApply,kHdSunContactOptimized,kHdSunContactCompare,kHdSunContactGpu1,kHdSunBlurFast,kHdSunApplyFused,kHdSunTemporal};
     const size_t bytes[]={sizeof kHdSunContact,sizeof kHdSunBlur,sizeof kHdSunApply,
-        sizeof kHdSunContactOptimized,sizeof kHdSunContactCompare,sizeof kHdSunContactGpu1,sizeof kHdSunBlurFast,sizeof kHdSunApplyFused}; // Claude LAT1: [5] = GPU1 without LAT1 (bench)
-    for(uint32_t i=0;i<8;++i) {
+        sizeof kHdSunContactOptimized,sizeof kHdSunContactCompare,sizeof kHdSunContactGpu1,sizeof kHdSunBlurFast,sizeof kHdSunApplyFused,sizeof kHdSunTemporal}; // Claude LAT1: [5] = GPU1 without LAT1 (bench)
+    for(uint32_t i=0;i<9;++i) {
         VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=bytes[i];ci.pCode=code[i];
         VkShaderModule module=VK_NULL_HANDLE;
         if(s->CreateShaderModule(s->device.device,&ci,nullptr,&module)!=VK_SUCCESS) {
@@ -184,7 +188,7 @@ bool Effect::Init(const WXL_VkRenderApi* api) {
     sampler.addressModeU=sampler.addressModeV=sampler.addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     if(s->CreateSampler(s->device.device,&sampler,nullptr,&s->sampler)!=VK_SUCCESS) return fail("nearest sampler");
     uint32_t count=PassCount*s->device.frameSlots;
-    VkDescriptorPoolSize sizes[4]={{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,16*count},{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,2*count},{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,count},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,count}};
+    VkDescriptorPoolSize sizes[4]={{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,18*count},{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,2*count},{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,count},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,count}};
     VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pool.maxSets=count;pool.poolSizeCount=4;pool.pPoolSizes=sizes;
     if(s->CreateDescriptorPool(s->device.device,&pool,nullptr,&s->pool)!=VK_SUCCESS) return fail("descriptor pool");
     std::array<VkDescriptorSetLayout,MaxSlots*PassCount> layouts{};layouts.fill(s->setLayout);
@@ -197,9 +201,9 @@ bool Effect::Init(const WXL_VkRenderApi* api) {
         WXL_VkBufferDesc desc{sizeof(Constants),VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,WXL_VK_MEMORY_HOST};
         auto& slot=s->slots[i];slot.uniform=api->CreateBuffer(&desc,&slot.buffer);
         if(!slot.uniform || !slot.buffer.mapped)return fail("shadow constant buffer");
-        WXL_VkBufferDesc proofDesc{16,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,WXL_VK_MEMORY_HOST}; // Claude GPU1
+        WXL_VkBufferDesc proofDesc{32,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,WXL_VK_MEMORY_HOST}; // Claude GPU1
         slot.proofHandle=api->CreateBuffer(&proofDesc,&slot.proofBuffer);
-        if(slot.proofHandle && slot.proofBuffer.mapped) std::memset(slot.proofBuffer.mapped,0,16);
+        if(slot.proofHandle && slot.proofBuffer.mapped) std::memset(slot.proofBuffer.mapped,0,32);
         else { if(slot.proofHandle) api->RetireBuffer(slot.proofHandle,0); slot.proofHandle=nullptr; }   // proof unavailable, shadows unaffected
     }
     // Claude SOLMM1: the tiles' pipeline. Any failure leaves the tiles off (the contact pass reads every tap, as before).
@@ -284,6 +288,7 @@ bool BuildConstants(const WXL_VkStageContext& ctx,const Settings& settings,const
  c.contact[0]=clamp(settings.contactThickness,.08f,.005f,.3f);c.contact[1]=clamp(settings.contactStart,.035f,.005f,.2f);c.contact[2]=clamp(settings.contactStrength,1,0,1);c.contact[3]=clamp(settings.grassShade,1,0,1);c.jitter[3]=4; // grass: shade in the ground's shadow, up to 4 yd in front of it
  c.jitter[0]=settings.extraJitterX;c.jitter[1]=settings.extraJitterY;c.jitter[2]=ctx.swapRB?1.0f:0.0f;
  std::memcpy(c.rows,maps.rows,sizeof c.rows);std::memcpy(c.maps,maps.meta,sizeof c.maps);
+ if(settings.feFilter)std::memcpy(c.csm,maps.csm,sizeof c.csm); // Claude CSM1: the cascades' splits, For Ever mode only (Ma version: zeros, unread)
  c.extra[0]=clamp(settings.pixelScale,1,.25f,1);c.extra[1]=settings.farFix?1.0f:0.0f;c.extra[2]=clamp(settings.farBias,.25f,0,1);c.extra[3]=clamp(settings.penumbraMin,.3f,0,1); /* HD (Claude) SH3: hdSunPenumbraMin */ // HD (Claude) O1: 1 = no FSR, the blur exactly as before
  const float* f=reinterpret_cast<const float*>(&c);for(size_t i=0;i<sizeof c/sizeof(float);++i)if(!std::isfinite(f[i]))return false;
  float l=c.sun[0]*c.sun[0]+c.sun[1]*c.sun[1]+c.sun[2]*c.sun[2];if(l<.01f)return false;
@@ -299,12 +304,49 @@ bool Effect::Record(const WXL_VkStageContext& ctx,const Settings& settings,const
  auto& slot=s->slots[ctx.frameSlot];if(slot.serial==ctx.serial||slot.serial>ctx.completedSerial){s->error="shadow slot duplicate/in flight";return false;}
  Constants c{};if(!BuildConstants(ctx,settings,maps,c)){s->error="shadow projection/depth/constants unsupported";return false;}
  for(int i=0;i<5;++i)if(c.maps[i][2]>.5f&&(!maps.views[i]||(maps.layouts[i]!=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL&&maps.layouts[i]!=VK_IMAGE_LAYOUT_GENERAL))){s->error="shadow map not sampleable";return false;}
- std::memcpy(slot.buffer.mapped,&c,sizeof c);s->api->FlushBuffer(slot.uniform);
  const bool optimized=settings.contactOpt!=0&&s->pipeline[3];
- const bool proof=(settings.contactOpt==2||settings.contactOpt==3||(settings.contactOpt==5&&s->pipeline[5]))&&optimized&&s->pipeline[4]&&settings.debug==0&&slot.proofHandle; // Claude LAT1: 4 is no proof
+ const bool proof=(settings.contactOpt==2||settings.contactOpt==3||settings.contactOpt==6||settings.contactOpt==7||(settings.contactOpt==5&&s->pipeline[5]))&&optimized&&s->pipeline[4]&&settings.debug==0&&slot.proofHandle; // Claude LAT1: 4 is no proof
+ // Claude DEMI1: the half pass (set 4) runs first, into image 1 (the blur's, free until pass 1); pass 0 then reads it (binding 9).
+ // Claude FEPLEIN1 (29 nov 2026): For Ever works out its shadow mask on every pixel. With its sharp PCF, the half pass (one pixel in
+ // four, then enlarged) undersampled the far shadows: their edges waved as the camera moved. The PCF mode is at full resolution.
+ // Claude FEDEMI1 (6 dec 2026, Max : le PCF lit maintenant la carte autrement) : hdSunDemiFe 1 = la demi-resolution aussi en PCF, 0 = FEPLEIN1.
+ const bool useHalf=settings.half&&(!settings.feFilter||settings.feHalf)&&optimized&&settings.debug==0&&(settings.contactOpt==1||settings.contactOpt==7);
+ // Claude TEMP1 (hdSunTemporal): the half pass works out one half pixel in two (checkerboard, the parity swaps every frame); set 5
+ // gives the others last frame's value, reprojected with last frame's camera, kept between the fresh neighbours. The history is
+ // two half-size images (sun, kind, depth) that swap every frame; on a size change or a missed frame it starts again (the fill
+ // then uses the neighbours alone).
+ bool temporal=useHalf&&settings.temporal&&s->pipeline[8]&&ctx.scene;bool histNew=false;
+ if(temporal){const uint32_t hw=(s->width+1)/2,hh=(s->height+1)/2;
+  if(s->histW!=hw||s->histH!=hh||!s->histHandle[0]||!s->histHandle[1]){
+   for(auto& h:s->histHandle)if(h){s->api->RetireImage(h,s->lastSerial);h=nullptr;}s->histW=s->histH=0;s->havePrev=false;
+   WXL_VkImageDesc hd{VK_FORMAT_R8G8B8A8_UNORM,hw,hh,1,VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_STORAGE_BIT,VK_IMAGE_ASPECT_COLOR_BIT};
+   bool made=true;for(int j=0;j<2;++j){s->histHandle[j]=s->api->CreateImage(&hd,&s->hist[j]);if(!s->histHandle[j])made=false;else ++s->allocations;}
+   if(!made){for(auto& h:s->histHandle)if(h){s->api->RetireImage(h,s->lastSerial);h=nullptr;}}else{s->histW=hw;s->histH=hh;histNew=true;}}
+  temporal=s->histHandle[0]&&s->histHandle[1];}
+ const uint32_t histCur=uint32_t(ctx.serial&1u);
+ if(temporal){
+  bool valid=s->havePrev&&!histNew&&ctx.serial>s->prevSerial&&ctx.serial-s->prevSerial<=2;
+  if(valid){ // this frame's view -> world (the inverse of view), then last frame's world -> clip
+   const float* v=ctx.scene->view;double a[4][8];
+   for(int r=0;r<4;++r)for(int k=0;k<8;++k)a[r][k]=k<4?double(v[r*4+k]):(k-4==r?1.0:0.0);
+   for(int col=0;col<4&&valid;++col){int piv=col;for(int r=col+1;r<4;++r)if(std::fabs(a[r][col])>std::fabs(a[piv][col]))piv=r;
+    if(!(std::fabs(a[piv][col])>1e-12)){valid=false;break;}if(piv!=col)for(int k=0;k<8;++k)std::swap(a[col][k],a[piv][k]);
+    const double d=a[col][col];for(int k=0;k<8;++k)a[col][k]/=d;
+    for(int r=0;r<4;++r)if(r!=col){const double m=a[r][col];for(int k=0;k<8;++k)a[r][k]-=m*a[col][k];}}
+   for(int r=0;r<4&&valid;++r)for(int k=0;k<4;++k){double m=0;for(int j=0;j<4;++j)m+=a[r][4+j]*double(s->prevViewProj[j*4+k]);
+    c.reproj[r][k]=float(m);if(!std::isfinite(c.reproj[r][k]))valid=false;}}
+  c.temporal[0]=float(histCur);c.temporal[1]=valid?1.0f:0.0f;c.temporal[2]=s->prevJitter[0];c.temporal[3]=s->prevJitter[1];
+  std::memcpy(s->prevViewProj,ctx.scene->viewProj,sizeof s->prevViewProj);s->prevJitter[0]=c.jitter[0];s->prevJitter[1]=c.jitter[1];s->prevSerial=ctx.serial;s->havePrev=true;
+ }else s->havePrev=false;
+ // Claude AOAMB1: the AO of this frame (worked out just before this stage) put on the ambient part by the apply pass, which
+ // always runs below; its own pass then stays out. Not in the proofs (their apply pass is the compare one) nor the views.
+ HD::VulkanAO::Fused ao{};
+ const bool aoFused=!proof&&settings.debug==0&&HD::VulkanAO::TakeFused(ctx.serial,ao);
+ if(aoFused){c.ao[0]=ao.strength;c.ao[1]=ao.half?1.0f:0.0f;c.ao[2]=1;}
+ std::memcpy(slot.buffer.mapped,&c,sizeof c);s->api->FlushBuffer(slot.uniform);
  // Claude GPU1: this slot's last frame has completed (checked above), so its count of differing pixels is final.
  if(slot.proofPending){ProofResult(static_cast<const uint32_t*>(slot.proofBuffer.mapped),slot.proofPixels,settings.contact,slot.proofMode);slot.proofPending=false;}
- if(proof){std::memset(slot.proofBuffer.mapped,0,16);s->api->FlushBuffer(slot.proofHandle);}
+ if(proof){std::memset(slot.proofBuffer.mapped,0,32);s->api->FlushBuffer(slot.proofHandle);}
  s_passTimer.Begin(ctx.cmd,ctx.frameSlot); // HD (Claude) lot D1
  s->Barrier(ctx.cmd,slot);
  VkMemoryBarrier start{VK_STRUCTURE_TYPE_MEMORY_BARRIER};start.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;start.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_UNIFORM_READ_BIT;
@@ -357,19 +399,24 @@ bool Effect::Record(const WXL_VkStageContext& ctx,const Settings& settings,const
  }
  uint32_t tileShifts=0;for(int i=0;i<5;++i)if(tileMask>>i&1u)tileShifts|=ts[i]<<(17+3*i); // Claude OMBRE1
  const bool fused=settings.light&&!proof&&settings.debug==0&&s->pipeline[6]&&s->pipeline[7]; // Claude OMBRE1
- for(uint32_t pass=0;pass<4;++pass){
+ if(temporal&&histNew){std::array<VkImageMemoryBarrier,2> hb{};for(int j=0;j<2;++j){auto&b=hb[j];b.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;b.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED;b.newLayout=VK_IMAGE_LAYOUT_GENERAL;b.image=s->hist[j].image;
+   b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;b.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};b.srcAccessMask=0;b.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;}
+  s->CmdPipelineBarrier(ctx.cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,nullptr,0,nullptr,2,hb.data());} // Claude TEMP1
+ for(uint32_t step=0;step<6;++step){const uint32_t pass=step==0?4u:(step==1?5u:step-2); // Claude TEMP1: 4 the half pass, 5 its temporal fill, then 0..3
+  if(pass==4&&!useHalf)continue;if(pass==5&&!temporal)continue;
   if(proof&&pass==2)continue;
   if(fused&&pass==2){s_passTimer.Stamp(ctx.cmd,ctx.frameSlot);continue;} // Claude OMBRE1: inside the apply pass
-  uint32_t src=pass==2||(fused&&pass==3)?1:0,dst=pass==1?1:0;
+  uint32_t src=pass==2||(fused&&pass==3)||(useHalf&&pass==0)||pass==5?1:0,dst=pass==1||pass==4||pass==5?1:0; // Claude DEMI1
   VkDescriptorImageInfo images[14]{};
   images[0]={s->sampler,ctx.depthView,ctx.depthLayout};images[1]={s->sampler,gb.normalView,gb.layout};
   images[2]={s->sampler,gb.shadowLowView,gb.layout};images[3]={s->sampler,gb.shadowHighView,gb.layout};
   for(int i=0;i<5;++i)images[4+i]=c.maps[i][2]>.5f?VkDescriptorImageInfo{s->sampler,maps.views[i],maps.layouts[i]}:VkDescriptorImageInfo{s->sampler,ctx.depthView,ctx.depthLayout};
-  images[9]={s->sampler,slot.images[src].view,VK_IMAGE_LAYOUT_GENERAL};images[10]={VK_NULL_HANDLE,slot.images[dst].view,VK_IMAGE_LAYOUT_GENERAL};images[11]={VK_NULL_HANDLE,ctx.colorView,ctx.colorLayout};
+  images[9]={s->sampler,slot.images[src].view,VK_IMAGE_LAYOUT_GENERAL};images[10]={VK_NULL_HANDLE,slot.images[dst].view,VK_IMAGE_LAYOUT_GENERAL};images[11]=pass==5?VkDescriptorImageInfo{VK_NULL_HANDLE,s->hist[histCur].view,VK_IMAGE_LAYOUT_GENERAL}:VkDescriptorImageInfo{VK_NULL_HANDLE,ctx.colorView,ctx.colorLayout}; // Claude TEMP1: this frame's history
   images[13]=proof&&pass==3?VkDescriptorImageInfo{s->sampler,slot.images[1].view,VK_IMAGE_LAYOUT_GENERAL}
+    :pass==5?VkDescriptorImageInfo{s->sampler,s->hist[histCur^1u].view,VK_IMAGE_LAYOUT_GENERAL} // Claude TEMP1: last frame's history
     :VkDescriptorImageInfo{s->sampler,gb.albedoView,gb.layout}; // HD (Claude) RM6
   VkDescriptorBufferInfo buffer{slot.buffer.buffer,0,sizeof c};VkWriteDescriptorSet writes[20]{};
-  VkDescriptorBufferInfo proofInfo{slot.proofBuffer.buffer,0,16}; // Claude GPU1
+  VkDescriptorBufferInfo proofInfo{slot.proofBuffer.buffer,0,32}; // Claude GPU1
   writes[14].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;writes[14].dstSet=slot.sets[pass];writes[14].dstBinding=14;writes[14].descriptorCount=1;
   writes[14].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;writes[14].pBufferInfo=&proofInfo;
   for(uint32_t i=0;i<14;++i){auto&w=writes[i];w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;w.dstSet=slot.sets[pass];w.dstBinding=i;w.descriptorCount=1;
@@ -380,15 +427,30 @@ bool Effect::Record(const WXL_VkStageContext& ctx,const Settings& settings,const
    for(uint32_t i=0;i<5;++i){tileInfo[i]=(tileMask>>i&1u)?VkDescriptorImageInfo{s->sampler,slot.tiles[i].images[0].view,VK_IMAGE_LAYOUT_GENERAL}:VkDescriptorImageInfo{s->sampler,s->dummy.view,VK_IMAGE_LAYOUT_GENERAL};
     auto&w=writes[15+i];w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;w.dstSet=slot.sets[pass];w.dstBinding=15+i;w.descriptorCount=1;w.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;w.pImageInfo=&tileInfo[i];}
    s->UpdateDescriptorSets(s->device.device,5,&writes[15],0,nullptr);}
+  if(pass==3){ // Claude AOAMB1: bindings 20, 21 of the apply pass, the AO and its depths (unread without it: c.ao.z = 0)
+   const VkDescriptorImageInfo aoInfo[2]={aoFused?VkDescriptorImageInfo{s->sampler,ao.ao,VK_IMAGE_LAYOUT_GENERAL}:VkDescriptorImageInfo{s->sampler,ctx.depthView,ctx.depthLayout},
+                                          aoFused?VkDescriptorImageInfo{s->sampler,ao.z0,VK_IMAGE_LAYOUT_GENERAL}:VkDescriptorImageInfo{s->sampler,ctx.depthView,ctx.depthLayout}};
+   VkWriteDescriptorSet aw[2]{};
+   for(uint32_t i=0;i<2;++i){aw[i].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;aw[i].dstSet=slot.sets[pass];aw[i].dstBinding=20+i;aw[i].descriptorCount=1;aw[i].descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;aw[i].pImageInfo=&aoInfo[i];}
+   s->UpdateDescriptorSets(s->device.device,2,aw,0,nullptr);}
   uint32_t flags[4]={settings.debug,pass==2?1u:0u,std::min(settings.quality,1u),settings.contact?1u:0u};
-  if(pass==0&&tileMask)flags[1]=(tileMask<<8)|tileShifts|(settings.tiles==3?65536u:0u); // Claude SOLMM1: the bands with tiles; 3 = the control
-  uint32_t pipeline=pass==0?(optimized&&settings.contactOpt!=3?3:0):(pass==3?2:1);
+  if((pass==0||pass==4)&&tileMask)flags[1]=(tileMask<<8)|tileShifts|(settings.tiles==3?65536u:0u); // Claude SOLMM1: the bands with tiles; 3 = the control
+  if(pass==4&&temporal)flags[0]|=0x10000000u; // Claude TEMP1: the checkerboard
+  if(pass==4)flags[0]|=0x20000000u;else if(pass==0&&useHalf)flags[0]|=0x40000000u; // Claude DEMI1: the half pass, then the pass that enlarges it
+  if(pass==0&&useHalf&&settings.halfSlope)flags[0]|=0x80000000u; // Claude DEMI2: the enlargement's depth test follows the slope
+  if(pass==0&&useHalf&&settings.halfBlur)flags[0]|=0x08000000u; // Claude DEMI4: the enlargement reads 4 x 4 half pixels (tent)
+  if(pass==4&&settings.halfNoise)flags[0]|=0x80000000u; // Claude DEMI3: the half pass reads its rotation noise on the half grid
+  if((pass==0||pass==4||(proof&&pass==1&&(settings.contactOpt==6||settings.contactOpt==7)))&&settings.feFilter)flags[2]|=8u; /* Claude FEADAPT1, FEDEMI1: proofs 6 and 7 in PCF compare PCF with PCF */ // Claude FEPCF1: For Ever's filter in place of the PCSS (HdSunCommon.glsl)
+  if(fused&&(pass==1||pass==3)&&settings.denoise&&!settings.feFilter)flags[2]|=4u; // Claude DEBRUIT1: the blur passes smooth the sun over 9 pixels (HdSunFlou.glsl)
+  if((pass==0||pass==4||(proof&&pass==1&&settings.contactOpt==7))&&settings.adapt)flags[1]|=8192u; // Claude DEMI1: proof 7 keeps ADAPT1 in the reference // Claude ADAPT1: read only by the optimized pass (HD_SUN_LAT1)
+  uint32_t pipeline=pass==0||pass==4?(optimized&&settings.contactOpt!=3?3:0):(pass==3?2:1);
   if(pass==0&&settings.contactOpt==4&&s->pipeline[5])pipeline=5; // Claude LAT1: GPU1 without LAT1 (A/B bench)
-  if(proof&&pass==1)pipeline=settings.contactOpt==5?5:0; // Claude LAT1: 5 = the reference is GPU1 before LAT1
+  if(proof&&pass==1)pipeline=settings.contactOpt==5?5:(settings.contactOpt==6||settings.contactOpt==7?3:0); /* Claude DEMI1: 7 = the reference is the full-resolution pass */ /* Claude ADAPT1: 6 = the reference is the optimized pass without ADAPT1 (bit 8192 is set on pass 0 only) */ // Claude LAT1: 5 = the reference is GPU1 before LAT1
   if(proof&&pass==3)pipeline=4;
   if(fused&&pass==1)pipeline=6;if(fused&&pass==3)pipeline=7; // Claude OMBRE1
+  if(pass==5)pipeline=8; // Claude TEMP1
   s->CmdBindPipeline(ctx.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,s->pipeline[pipeline]);s->CmdBindDescriptorSets(ctx.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,s->pipelineLayout,0,1,&slot.sets[pass],0,nullptr);
-  s->CmdPushConstants(ctx.cmd,s->pipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof flags,flags);s->CmdDispatch(ctx.cmd,(s->width+7)/8,(s->height+7)/8,1);s->Between(ctx.cmd);if(!proof)s_passTimer.Stamp(ctx.cmd,ctx.frameSlot); // HD (Claude) lot D1
+  s->CmdPushConstants(ctx.cmd,s->pipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof flags,flags);if(pass==4)s->CmdDispatch(ctx.cmd,(((s->width+1)/2+(temporal?1:0))/(temporal?2:1)+7)/8,((s->height+1)/2+7)/8,1);else if(pass==5)s->CmdDispatch(ctx.cmd,((s->width+1)/2+7)/8,((s->height+1)/2+7)/8,1);else s->CmdDispatch(ctx.cmd,(s->width+7)/8,(s->height+7)/8,1);s->Between(ctx.cmd);if(!proof&&pass!=4&&pass!=5)s_passTimer.Stamp(ctx.cmd,ctx.frameSlot); /* Claude DEMI1: the half pass counts in the contact pass time */ // HD (Claude) lot D1
  }
  if(proof){ // Claude GPU1: the count reaches the CPU once this frame has completed (read at this slot's next use)
   VkMemoryBarrier toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER};toHost.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;toHost.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
@@ -396,7 +458,7 @@ bool Effect::Record(const WXL_VkStageContext& ctx,const Settings& settings,const
   slot.proofPending=true;slot.proofPixels=uint64_t(s->width)*s->height;slot.proofMode=settings.contactOpt;
  }
  slot.initialized=true;slot.serial=s->lastSerial=ctx.serial;
- s->error=(settings.contactOpt==2||settings.contactOpt==3||settings.contactOpt==5)&&!proof?"Comparaison PCSS/contact indisponible"
+ s->error=(settings.contactOpt==2||settings.contactOpt==3||settings.contactOpt==5||settings.contactOpt==6||settings.contactOpt==7)&&!proof?"Comparaison PCSS/contact indisponible"
      :(settings.contactOpt==1&&!optimized?"Optimisation PCSS/contact indisponible":"");
  return true;
 }
@@ -407,6 +469,7 @@ bool Effect::Shutdown(uint64_t completed) {
         for(auto handle:slot.handles)if(handle)s->api->RetireImage(handle,slot.serial);if(slot.uniform)s->api->RetireBuffer(slot.uniform,slot.serial);if(slot.proofHandle)s->api->RetireBuffer(slot.proofHandle,slot.serial);}
     if(s->pool) s->DestroyDescriptorPool(s->device.device,s->pool,nullptr);
     if(s->dummyHandle) s->api->RetireImage(s->dummyHandle,s->lastSerial); // Claude SOLMM1
+    for(auto handle:s->histHandle) if(handle) s->api->RetireImage(handle,s->lastSerial); // Claude TEMP1
     if(s->tilePipeline) s->DestroyPipeline(s->device.device,s->tilePipeline,nullptr);
     if(s->tilePool) s->DestroyDescriptorPool(s->device.device,s->tilePool,nullptr);
     if(s->tilePipelineLayout) s->DestroyPipelineLayout(s->device.device,s->tilePipelineLayout,nullptr);
@@ -432,6 +495,15 @@ CVar *enabled=nullptr,*contact=nullptr,*quality=nullptr,*debug=nullptr,*strength
 CVar* telemetry=nullptr; // Expensive text/file diagnostics only when explicitly requested.
 CVar* contactOpt=nullptr;CVar* tilesVar=nullptr; // Claude SOLMM1
 CVar* lightVar=nullptr; // Claude OMBRE1
+CVar* adaptVar=nullptr; // Claude ADAPT1
+CVar* halfVar=nullptr; // Claude DEMI1
+CVar* halfSlopeVar=nullptr; // Claude DEMI2
+CVar* halfNoiseVar=nullptr; // Claude DEMI3
+CVar* halfBlurVar=nullptr; // Claude DEMI4
+CVar* denoiseVar=nullptr; // Claude DEBRUIT1
+CVar* feFilterVar=nullptr;CVar* feHalfVar=nullptr; // Claude FEPCF1, FEDEMI1
+CVar* csmVar=nullptr;CVar* csmFirstVar=nullptr;CVar* csmFarVar=nullptr;bool csmOn=false;float csmFirst=18,csmFar=576;CVar* csmFineVar=nullptr;bool csmFine=false; // Claude CSM1, CSM2048
+CVar* temporalVar=nullptr; // Claude TEMP1
 char lastInfo[256]{};
 int diagFrames=0,diagFail=0,diagGbFail=0,diagUncaptured=0;char diagErr[96]{}; // HD diagnostic: frames since the last hdSunDiag line
 void Info(const char*s){if(!info||!s)return;char next[sizeof lastInfo]{};std::snprintf(next,sizeof next,"%s",s);if(std::strcmp(next,lastInfo)){std::memcpy(lastInfo,next,sizeof lastInfo);info->Set(lastInfo,true,false,false,false);}}
@@ -448,6 +520,7 @@ void Mode(bool on){
  active=on;Bridge::enabled=on;for(auto&id:Bridge::ids)id=0;
 }
 }
+bool CsmWanted(float& first,float& farZ,bool& fine){first=csmFirst;farZ=csmFar;fine=csmFine;return csmOn&&config.enabled&&FullCasters();} // Claude CSM1
 bool TakePcfReload(){bool reload=pcfReload;pcfReload=false;return reload;}
 bool FullCasters(){return active && g_theGxDevicePtr && g_theGxDevicePtr->m_api==GxApi_Vulkan;}
 void CaptureNativeMaps(){
@@ -468,6 +541,7 @@ void CaptureNativeMaps(){
   nativeMaps.meta[i][0]=i==0||i==4?CShadowCache::s_extDynShadow.m_radius:CShadowCache::s_extShadowBands[i-1].m_radius;
   nativeMaps.meta[i][1]=1.0f/image->extent.width;nativeMaps.meta[i][2]=1;nativeMaps.meta[i][3]=4000;
  }
+ CShadowCache::CsmSplits(nativeMaps.csm); // Claude CSM1: the splits these maps were fitted to
  if(g_hdShadowTrace){g_hdShadowTrace("sh.captured",float(nativeMaps.captured));g_hdShadowTrace("sh.late",float(nativeMaps.late)); // Claude LT2: which image each map is, its layout, its rows
   for(int i=0;i<5;++i){char k[32];auto*im=static_cast<const wxlvk::vk::texture::Image*>(nativeMaps.images[i]);std::snprintf(k,sizeof k,"sh.m%d.id",i);g_hdShadowTrace(k,im?float(im->id):-1.f);
    std::snprintf(k,sizeof k,"sh.m%d.layout",i);g_hdShadowTrace(k,im?float(im->layout):-1.f);std::snprintf(k,sizeof k,"sh.m%d.radius",i);g_hdShadowTrace(k,nativeMaps.meta[i][0]);}
@@ -494,12 +568,37 @@ bool Init(){
 }
 void Resize(){
  if(!registration)return;
- if(!contactOpt)contactOpt=Var("hdSunContactOpt","HD (GPU1) ombres de contact : 1 = le rayon saute les pixels deja a l ombre de la carte (meme image), 0 = original, 2 = preuve (vert = egal, magenta = different, Logs\\preuve-contact.txt), 3 = temoin de la preuve (original contre original), 4 = optimise sans LAT1 (banc A/B), 5 = preuve LAT1 contre l optimise d avant LAT1","1",0);
+ if(!contactOpt)contactOpt=Var("hdSunContactOpt","HD (GPU1) ombres de contact : 1 = le rayon saute les pixels deja a l ombre de la carte (meme image), 0 = original, 2 = preuve (vert = egal, magenta = different, Logs\\preuve-contact.txt), 3 = temoin de la preuve (original contre original), 4 = optimise sans LAT1 (banc A/B), 5 = preuve LAT1 contre l optimise d avant LAT1, 6 = preuve ADAPT1 contre l optimise sans ADAPT1, 7 = preuve DEMI1 contre la pleine resolution","1",0);
  if(!tilesVar)tilesVar=Var("hdSunTiles","HD (Claude SOLMM1) ombres du soleil : 1 = les pixels dont toute la zone de la carte est sans bloqueur (ou toute a l ombre) ne lisent pas les 12 + 24 echantillons de la penombre (meme image : preuve avec hdSunContactOpt 2), 0 = avant, 3 = temoin (zone trop petite : la preuve doit trouver des differences)","1",0);
  if(!lightVar)lightVar=Var("hdOmbre1","HD (Claude OMBRE1) ombres douces du soleil : 1 = flous fusionnes et tuiles fines (image identique), 0 = avant","1",0);
  config.light=!lightVar||lightVar->m_intValue!=0; // Claude OMBRE1
+ if(!adaptVar)adaptVar=Var("hdSunAdapt","HD (Claude ADAPT1) ombres douces du soleil : 1 = 8 lectures d abord, si elles voient toutes le soleil ou toutes l ombre le pixel s arrete la (identique a l oeil, preuve avec hdSunContactOpt 2), 0 = avant (24 lectures partout)","1",0);
+ config.adapt=!adaptVar||adaptVar->m_intValue!=0;
+ if(!halfVar)halfVar=Var("hdSunHalf","HD (Claude DEMI1) ombres douces du soleil : 1 = calculees sur un pixel sur quatre puis agrandies selon la profondeur (les bords d objets sont calcules en entier ; identique a l oeil, preuve avec hdSunContactOpt 7), 0 = avant (chaque pixel)","1",0);
+ config.half=!halfVar||halfVar->m_intValue!=0; // Claude DEMI1 // Claude ADAPT1
+ if(!halfSlopeVar)halfSlopeVar=Var("hdSunHalfPente","HD (Claude DEMI2) ombres douces du soleil en demi-resolution : 1 = l agrandissement accepte les pixels voisins selon la pente du sol (plus de fines lignes horizontales au bord des ombres quand la camera tourne), 0 = avant (3 % de profondeur seulement)","1",0);
+ config.halfSlope=!halfSlopeVar||halfSlopeVar->m_intValue!=0; // Claude DEMI2
+ if(!halfNoiseVar)halfNoiseVar=Var("hdSunHalfBruit","HD (Claude DEMI3) ombres douces du soleil en demi-resolution : 1 = le bruit de rotation est lu sur la grille demi (plus de fines rayures sur les pierres a l ombre), 0 = avant (bruit lu aux pixels pairs)","1",0);
+ config.halfNoise=!halfNoiseVar||halfNoiseVar->m_intValue!=0; // Claude DEMI3
+ if(!halfBlurVar)halfBlurVar=Var("hdSunHalfFlou","HD (Claude DEMI4) ombres douces du soleil en demi-resolution : 1 = l agrandissement lit 4 x 4 pixels demi (le bruit de la demi-resolution est lisse a sa taille, plus de grain ni de rayures), 0 = avant (2 x 2)","1",0);
+ config.halfBlur=!halfBlurVar||halfBlurVar->m_intValue!=0; // Claude DEMI4
+ if(!denoiseVar)denoiseVar=Var("hdSunDebruit","HD (Claude DEBRUIT1) ombres douces du soleil : 1 = la penombre est lissee sur 9 pixels (sigma 2, profondeur et pente), plus de grain dans l ombre douce des petits objets (personnage), 0 = avant (5 pixels)","1",0);
+ config.denoise=!denoiseVar||denoiseVar->m_intValue!=0; // Claude DEBRUIT1
+ if(!feFilterVar)feFilterVar=Var("hdSunFiltreFe","HD (Claude FEPCF1) mode For Ever exact (hdRendu 1) : 1 = le filtre d ombre de For Ever (32 lectures fixes, ni PCSS ni bruit), 0 = nos ombres douces PCSS (defaut depuis le 29 nov, choix de Max)","0",0);
+ if(!feHalfVar)feHalfVar=Var("hdSunDemiFe","HD (Claude FEDEMI1) filtre For Ever (hdSunFiltreFe 1) : 1 = calcule en demi-resolution comme nos ombres douces (preuve hdSunContactOpt 7), 0 = pleine resolution (FEPLEIN1, avant)","1",0);
+ config.feHalf=!feHalfVar||feHalfVar->m_intValue!=0; // Claude FEDEMI1
+ {CVar* rendu=CVar::LookupRegistered("hdRendu");config.feFilter=rendu&&rendu->m_intValue==1&&(!feFilterVar||feFilterVar->m_intValue!=0);} // Claude FEPCF1
+ if(!csmVar)csmVar=Var("hdSunCsm","HD (Claude CSM1) mode For Ever (hdRendu 1, hdSunFiltreFe 1) : 1 = les ombres du soleil en 4 cascades ajustees a la vue, comme For Ever (plus de ligne de passage qui suit le joueur au loin), 0 = les cartes autour du joueur (avant)","1",0);
+ if(!csmFirstVar)csmFirstVar=Var("hdSunCsmPres","HD (Claude CSM1) fin de la premiere cascade du soleil (yards de profondeur de vue, 4 a 60 ; defaut 18)","18",0);
+ if(!csmFarVar)csmFarVar=Var("hdSunCsmLoin","HD (Claude CSM1) fin de la derniere cascade du soleil (yards de profondeur de vue, 150 a 1200 ; defaut 576, comme avant)","576",0);
+ csmOn=config.feFilter&&csmVar&&csmVar->m_intValue!=0; // Claude CSM1
+ if(!csmFineVar)csmFineVar=Var("hdSunCsm4k","HD (Claude CSM2048) cascades du soleil (hdSunCsm 1) : 0 = les 4 cartes en 2048 comme For Ever (shadowTextureSize 2048), 1 = avant (les cascades 3 et 4 en 4096)","0",0);
+ csmFine=csmFineVar&&csmFineVar->m_intValue!=0; // Claude CSM2048
+ csmFirst=csmFirstVar?std::clamp(csmFirstVar->m_floatValue,4.0f,60.0f):18.0f;csmFar=csmFarVar?std::clamp(csmFarVar->m_floatValue,150.0f,1200.0f):576.0f;
+ if(!temporalVar)temporalVar=Var("hdSunTemporal","HD (Claude TEMP1) ombres douces du soleil : 1 = la demi-resolution ne calcule qu un pixel sur deux par image (damier), les autres reprennent l image d avant (reprojetee, gardee entre les voisins frais) ; 0 = avant (identique a l oeil, preuve avec hdSunContactOpt 7)","0",0);
+ config.temporal=temporalVar&&temporalVar->m_intValue!=0; // Claude TEMP1
  config.tiles=tilesVar?static_cast<uint32_t>(std::clamp(tilesVar->m_intValue,0,3)):0;
- config.contactOpt=contactOpt?static_cast<uint32_t>(std::clamp(contactOpt->m_intValue,0,5)):0; // Claude LAT1: 4 = GPU1 without LAT1, 5 = proof LAT1 vs GPU1
+ config.contactOpt=contactOpt?static_cast<uint32_t>(std::clamp(contactOpt->m_intValue,0,7)):0; // Claude LAT1: 4 = GPU1 without LAT1, 5 = proof LAT1 vs GPU1
  config.enabled=enabled&&enabled->m_intValue!=0&&receiverReady;config.contact=contact&&contact->m_intValue!=0;config.quality=quality?quality->m_intValue:1;config.debug=debug?std::clamp(debug->m_intValue,0,25):0; // HD (Claude) RM7 diag: 8..25
  config.strength=strength?strength->m_floatValue:1;config.sunAngle=angle?angle->m_floatValue:.04f;config.maxPenumbra=penumbra?penumbra->m_floatValue:3.0f;config.normalBias=bias?bias->m_floatValue:.015f;
  config.contactLength=length?length->m_floatValue:1.5f;config.contactThickness=thickness?thickness->m_floatValue:.08f;config.contactStrength=contactStrength?contactStrength->m_floatValue:1.0f;config.tagTolerance=tagTolerance?tagTolerance->m_floatValue:.03f;config.grassShade=grassShade?grassShade->m_floatValue:1.0f;

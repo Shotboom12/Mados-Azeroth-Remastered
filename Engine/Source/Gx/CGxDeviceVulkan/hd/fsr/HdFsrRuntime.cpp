@@ -301,9 +301,13 @@ void Frame() {
                                                                     : "TEST impossible: fonctions GPU indisponibles";
         }
     }
+    // Claude DLSSC1 (2026-12-07): DLSS is a mode of play, no longer a test: hdDLSS 1 alone runs the path the menu ran
+    // through hdFSRTest 2 (world target, depth, camera and object motion, jitter), with no test number to set.
+    if (o.dlss && o.upscale && !test && g_up.runtime && g_up.deviceFeatures && g_core.IsOpen())
+        g_mode = Upscale::CameraOnly;
     // Claude 2026-11-02 (DLSS): the upscaler's own status is hdDLSSInfo (DLSS, or FSR when DLSS cannot run).
     if (o.dlss && (g_mode == Upscale::CameraOnly || g_mode == Upscale::CameraOnlyFlipped))
-        g_applied.upscaleWhy = "TEST 2: DLSS demande (etat dans hdDLSSInfo)";
+        g_applied.upscaleWhy = test ? "TEST 2: DLSS demande (etat dans hdDLSSInfo)" : "DLSS (etat dans hdDLSSInfo)";
     if (g_failure && g_mode != Upscale::Off) g_applied.upscaleWhy = g_failure;
 
     // Step D, as a test only (the motion is the camera's): the swapchain follows the wish, one rebuild per change.

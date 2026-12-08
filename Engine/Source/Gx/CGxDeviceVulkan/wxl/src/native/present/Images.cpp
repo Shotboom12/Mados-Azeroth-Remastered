@@ -116,6 +116,15 @@ namespace wxlvk::native::present::detail
         s.depthSavedBlock  = memory::Block();
         s.depthSavedLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         s.depthSavedValid  = false;
+        // Claude EAUPROF1: the depth with the water too.
+        if (s.depthWaterView != VK_NULL_HANDLE) d.DestroyImageView(s.device, s.depthWaterView, nullptr);
+        if (s.depthWater != VK_NULL_HANDLE) d.DestroyImage(s.device, s.depthWater, nullptr);
+        memory::Free(s.depthWaterBlock);
+        s.depthWaterView   = VK_NULL_HANDLE;
+        s.depthWater       = VK_NULL_HANDLE;
+        s.depthWaterBlock  = memory::Block();
+        s.depthWaterLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        s.depthWaterSerial = ~0ull;
         if (s.backView != VK_NULL_HANDLE) d.DestroyImageView(s.device, s.backView, nullptr);
         if (s.backImage != VK_NULL_HANDLE) d.DestroyImage(s.device, s.backImage, nullptr);
         memory::Free(s.backBlock);

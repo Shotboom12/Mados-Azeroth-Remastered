@@ -464,6 +464,20 @@ float4 main(float2 vpos : VPOS) : COLOR0 {
         bool have = LightFog(lights.m_data[0], time, storm, fog);
         float strength = have ? 1.0f : 0.0f;
 
+        // ZONESH (lot H): For Ever's zone lights, between the global light and the circles (DayNight::DoAreaLights)
+        const LightRec* zones[5];
+        float zoneWeights[5];
+        for (int32_t i = 0, n = HD::ForeverZonesHere(zones, zoneWeights); i < n; i++) {
+            HD::ForeverFog other;
+            const float w = zoneWeights[i];
+            if (LightFog(zones[i], time, storm, other)) {
+                if (!have) { fog = other; have = true; strength = w; }
+                else { LerpFog(fog, other, w); strength += (1.0f - strength) * w; }
+            } else if (!HD::ForeverSettingWithoutFog(zones[i], 0)) { // TROU1: a hole of our table leaves the fog as it is
+                strength *= 1.0f - w;
+            }
+        }
+
         struct Near { const LightRec* light; float distSq; float weight; };
         Near nearLights[32];
         int32_t count = 0;
@@ -499,7 +513,7 @@ float4 main(float2 vpos : VPOS) : COLOR0 {
             if (LightFog(nearLights[i].light, time, storm, other)) {
                 if (!have) { fog = other; have = true; strength = w; }
                 else { LerpFog(fog, other, w); strength += (1.0f - strength) * w; }
-            } else {
+            } else if (!HD::ForeverSettingWithoutFog(nearLights[i].light, 0)) { // TROU1: a hole of our table leaves the fog as it is
                 strength *= 1.0f - w;
             }
         }

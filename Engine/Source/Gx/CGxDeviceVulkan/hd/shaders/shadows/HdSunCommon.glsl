@@ -16,6 +16,10 @@ layout(std140,set=0,binding=12) uniform Params {
  vec4 screen,view,rect,projection,depth,sun,settings,contact,jitter;
  vec4 rows[15];vec4 maps[5];
  vec4 extra; // HD (Claude) O1: x = render size / display size (1 without FSR), y = 1 O1 corrections on (hdSunFarFix), z = hdSunFarBias, w = SH3 hdSunPenumbraMin (yards)
+ vec4 reproj[4]; // Claude TEMP1: this frame's view space -> last frame's clip (rows)
+ vec4 temporal; // Claude TEMP1: x parity, y history usable, zw last frame's extra jitter
+ vec4 csm; // Claude CSM1: the 4 cascade split depths (For Ever mode, hdSunCsm), x = 0: the maps around the player
+ vec4 ao; // Claude AOAMB1: x = AO strength, y = 1 the AO is at half resolution, z = 1 the apply pass puts the AO in (ambient part only), 0 = no AO here
 } c;
 layout(push_constant) uniform Pass {uvec4 flags;} pc;
 // HD (Claude) O1: one D32 step of the stored depth at view depth z, in yards (forward Z: grows with z*z)
@@ -130,6 +134,20 @@ vec2 tileAt(int i,ivec2 t){if(i==0)return texelFetch(tiles0,t,0).rg;if(i==1)retu
    float ref=q.z-rp.z+dot(rp.xy,(b+.5)*texel-uv),sx=rp.x*texel,sy=rp.y*texel; \
    vec4 lit=step(vec4(ref+sy,ref+sx+sy,ref+sx,ref),d); \
    visible+=mix(mix(lit.w,lit.z,w.x),mix(lit.x,lit.y,w.x),w.y);}}
+// Claude ADAPT1 (27 nov 2026, identique a l'oeil) : 8 lectures du filtre d'abord (le centre, deux du milieu, cinq du bord, tous
+// les sens). Si les 8 voient toutes le soleil en entier, ou toutes l'ombre en entier, le pixel prend 1 ou 0 sans les 24 lectures.
+// Sinon les 24 lectures d'origine sont faites comme avant, dans le meme ordre : la penombre ne change pas d'un bit.
+// Claude FEPCF1, 29 nov 2026 (hdSunFiltreFe, bit 8 de pc.flags.z, mode For Ever exact) : le filtre d'ombre de For Ever, recopie de son
+// shader shadowmask (desassemble) : pas de recherche de bloqueur (pas de PCSS), pas de rotation par pixel (pas de bruit), 32 lectures
+// fixes (son motif de Poisson, icb 0..31) sur un rayon de 4 texels divise par (cascade + 1), chaque lecture une comparaison bilineaire
+// (comme son sample_c_lz), moyenne / 32. Le biais reste le notre (plan du recepteur), fait pour nos cartes.
+const vec2 fePoisson[32]=vec2[32](vec2(0,0),vec2(-0.865847,0.499921),vec2(0.748615,0.661246),vec2(0.171309,-0.983009),vec2(-0.848891,-0.506623),vec2(0.919669,-0.341727),vec2(-0.082542,0.963083),vec2(-0.395618,-0.86563),vec2(-0.56736,0.011666),vec2(0.532478,0.150171),vec2(0.35977,-0.408152),vec2(-0.264445,0.470592),vec2(0.246427,0.60376),vec2(-0.095552,-0.505149),vec2(-0.510947,0.845202),vec2(0.98709,0.130343),vec2(0.689525,-0.718922),vec2(-0.467138,-0.398913),vec2(-0.962039,-0.096867),vec2(0.437112,0.896044),vec2(0.219864,0.272235),vec2(0.626137,-0.17375),vec2(-0.547811,0.333486),vec2(0.346549,-0.71861),vec2(-0.845724,0.19083),vec2(0.317712,-0.088145),vec2(-0.271966,-0.140227),vec2(-0.250756,0.164748),vec2(0.510586,0.450274),vec2(-0.072931,-0.829136),vec2(-0.639261,-0.710303),vec2(-0.032163,0.631915));
+#define FEPCF1_FILTER(S) for(int n0=0;n0<32;n0+=LAT1_K){vec2 tp[LAT1_K];vec4 dd[LAT1_K];   [[unroll]] for(int k=0;k<LAT1_K;++k){tp[k]=uv+fePoisson[n0+k]*feR;dd[k]=textureGather(S,tp[k],0);}   [[unroll]] for(int k=0;k<LAT1_K;++k){vec2 tap=tp[k];if(LAT1_OFF(tap)){visible+=1;continue;}    vec2 f=tap/texel-.5,b=floor(f),w=f-b;vec4 d=dd[k];    float ref=q.z-rp.z+dot(rp.xy,(b+.5)*texel-uv),sx=rp.x*texel,sy=rp.y*texel;    vec4 lit=step(vec4(ref+sy,ref+sx+sy,ref+sx,ref),d);    visible+=mix(mix(lit.w,lit.z,w.x),mix(lit.x,lit.y,w.x),w.y);}}
+// Claude FEADAPT1 (6 dec 2026, identique a l'oeil, hdSunAdapt) : ADAPT1 sur le filtre For Ever. 8 de ses 32 lectures d'abord (le
+// centre, deux du milieu, cinq du bord tout autour) ; si les 8 voient toutes le soleil ou toutes l'ombre, le pixel prend 1 ou 0.
+// Sinon les 32 lectures sont faites comme avant, dans le meme ordre : la penombre ne change pas d'un bit.
+#define FEADAPT1_PRE(S) {const int sel[8]=int[8](0,8,9,6,15,16,7,1);vec2 tp[8];vec4 dd[8];float lo=1,hi=0;   [[unroll]] for(int k=0;k<8;++k){tp[k]=uv+fePoisson[sel[k]]*feR;dd[k]=textureGather(S,tp[k],0);}   [[unroll]] for(int k=0;k<8;++k){vec2 tap=tp[k];float v=1;if(!LAT1_OFF(tap)){    vec2 f=tap/texel-.5,b=floor(f),w=f-b;vec4 d=dd[k];    float ref=q.z-rp.z+dot(rp.xy,(b+.5)*texel-uv),sx=rp.x*texel,sy=rp.y*texel;    vec4 lit=step(vec4(ref+sy,ref+sx+sy,ref+sx,ref),d);v=mix(mix(lit.w,lit.z,w.x),mix(lit.x,lit.y,w.x),w.y);}    lo=min(lo,v);hi=max(hi,v);}   if(hi==0.0)return 0.0;if(lo==1.0)return 1.0;}
+#define ADAPT1_PRE(S) {const int sel[8]=int[8](20,1,2,11,12,13,16,17);vec2 tp[8];vec4 dd[8];float lo=1,hi=0;   [[unroll]] for(int k=0;k<8;++k){tp[k]=uv+rot*disk[sel[k]]*radius;dd[k]=textureGather(S,tp[k],0);}   [[unroll]] for(int k=0;k<8;++k){vec2 tap=tp[k];float v=1;if(!LAT1_OFF(tap)){    vec2 f=tap/texel-.5,b=floor(f),w=f-b;vec4 d=dd[k];    float ref=q.z-rp.z+dot(rp.xy,(b+.5)*texel-uv),sx=rp.x*texel,sy=rp.y*texel;    vec4 lit=step(vec4(ref+sy,ref+sx+sy,ref+sx,ref),d);v=mix(mix(lit.w,lit.z,w.x),mix(lit.x,lit.y,w.x),w.y);}    lo=min(lo,v);hi=max(hi,v);}   if(hi==0.0)return 0.0;if(lo==1.0)return 1.0;}
 #endif
 float pcss(int i,vec3 p,vec3 n,float z) {
  if(c.maps[i].z<.5)return 1;
@@ -138,7 +156,7 @@ float pcss(int i,vec3 p,vec3 n,float z) {
  vec3 rp=receiverPlane(i,n,z);
  // HD (Claude) SH3: yard = one yard in map uv (the map spans 2 x radius yards)
  float texel=c.maps[i].y,yard=1/(2*c.maps[i].x),search=min(c.settings.z*yard,.06);
- int blockers=pc.flags.z==0u?8:12,filters=pc.flags.z==0u?16:24;
+ int blockers=(pc.flags.z&1u)==0u?8:12,filters=(pc.flags.z&1u)==0u?16:24;
 #ifdef HD_SUN_LAT1
  // Claude SOLMM1: every tap below (blockers) is within max(search, texel) of uv (|disk| < 1), every filter tap within
  // wide <= max(search, texel), its gather and its texel centre within one texel more: R holds them all, with a texel to spare.
@@ -146,8 +164,9 @@ float pcss(int i,vec3 p,vec3 n,float z) {
  // lies within base +- slope. All texels at or above the highest reference: no blocker, the loop below ends with count 0 and
  // the PCSS returns 1. All below the lowest: every blocker tap counts, every filter corner is shadowed, visible stays 0 and
  // it returns 0. Anything else (or the region not wholly on the map): the taps are read as before.
- if(((pc.flags.y>>(8+i))&1u)!=0u){
-  float R=(pc.flags.y&65536u)!=0u?2*texel:max(search,texel)+3*texel;
+ const bool fe=(pc.flags.z&8u)!=0u;float feR=texel*4.0/float(i==4?1:min(i,3)+1); // Claude FEPCF1
+ if(((pc.flags.y>>(8+i))&1u)!=0u&&(!fe||feR+2*texel<=max(search,texel)+3*texel)){
+  float R=(pc.flags.y&65536u)!=0u?2*texel:fe?feR+2*texel:max(search,texel)+3*texel; // Claude FEPCF1: the tiles cover the For Ever disk (4 texels at most) with its gather texel
   if(uv.x-R>=0&&uv.y-R>=0&&uv.x+R<=1&&uv.y+R<=1){
    vec2 mm=tileAt(i,ivec2(uv/texel)>>int((pc.flags.y>>(17+3*i))&7u));
    float base=q.z-rp.z,slope=(abs(rp.x)+abs(rp.y))*R,eps=1e-5*(1+slope+abs(base));
@@ -155,6 +174,10 @@ float pcss(int i,vec3 p,vec3 n,float z) {
    if(mm.y<base-slope-eps)return 0;
   }
  }
+#endif
+#ifdef HD_SUN_LAT1
+ if(fe){if((pc.flags.y&8192u)!=0u){if(i==0){FEADAPT1_PRE(shadow0)}else if(i==1){FEADAPT1_PRE(shadow1)}else if(i==2){FEADAPT1_PRE(shadow2)}else if(i==3){FEADAPT1_PRE(shadow3)}else{FEADAPT1_PRE(shadow4)}} // Claude FEADAPT1
+  float visible=0;if(i==0){FEPCF1_FILTER(shadow0)}else if(i==1){FEPCF1_FILTER(shadow1)}else if(i==2){FEPCF1_FILTER(shadow2)}else if(i==3){FEPCF1_FILTER(shadow3)}else{FEPCF1_FILTER(shadow4)}return visible/32.0;} // Claude FEPCF1
 #endif
  mat2 rot=HD_SUN_ROT_MAT;
  float sum=0,count=0;
@@ -170,6 +193,7 @@ float pcss(int i,vec3 p,vec3 n,float z) {
  float wide=max(search,texel*.65),radius=clamp((q.z-sum/count)*c.maps[i].w*c.settings.x*yard,min(max(texel*.65,c.extra.w*yard),wide),wide);
  float visible=0;
 #ifdef HD_SUN_LAT1
+ if((pc.flags.y&8192u)!=0u){if(i==0){ADAPT1_PRE(shadow0)}else if(i==1){ADAPT1_PRE(shadow1)}else if(i==2){ADAPT1_PRE(shadow2)}else if(i==3){ADAPT1_PRE(shadow3)}else{ADAPT1_PRE(shadow4)}}
  if(i==0){LAT1_FILTER(shadow0)}else if(i==1){LAT1_FILTER(shadow1)}else if(i==2){LAT1_FILTER(shadow2)}else if(i==3){LAT1_FILTER(shadow3)}else{LAT1_FILTER(shadow4)}
 #else
  for(int n=0;n<filters;++n){vec2 tap=uv+rot*disk[n]*radius;if(any(lessThan(tap,vec2(0)))||any(greaterThan(tap,vec2(1)))){visible+=1;continue;}
@@ -189,8 +213,34 @@ float environment(vec3 p,vec3 n,float z) {
  for(int i=last;i>=1;--i)if(s[i]<1.5)v=mix(pcss(i,p,n,z),v,s[i]);
  return v;
 }
+#ifdef HD_SUN_LAT1
+// Claude FECASC1 (29 nov 2026), mode PCF For Ever seulement (bit 8 de pc.flags.z) : le choix des cartes de For Ever, lu dans son
+// shadowmask. La carte = nombre de distances depassees par la profondeur de vue du pixel (continue : elle suit la camera, au lieu du
+// bord carre de notre carte, recentree par pas de 2 yd, qui faisait sauter l'anneau de passage a 34-39 yd a chaque pas). Au-dela de
+// 95 % de la distance, melange vers la carte suivante : mix(suivante, actuelle, (1 - t) * 20). Au bord de la carte (dernier dixieme),
+// fondu x10 : For Ever va vers l'eclaire, ici vers la carte suivante (nos cartes suivent le perso, pas le champ de vision ; vers
+// l'eclaire seulement sur la derniere). Distance de chaque carte = 0,9 x son rayon (20, 40, 160, 640 yd).
+float feFade(int i,vec3 p){vec2 uv=shadowCoord(i,p).xy*.5+.5;vec2 a=clamp(uv,0.,1.),b=clamp(1.-uv,0.,1.);return min(min(min(a.x,a.y),min(b.x,b.y))*10.,1.);}
+// Claude CSM1 (30 nov 2026) : avec hdSunCsm les 4 cartes sont les cascades de For Ever, ajustees a la vue (ShadowCache::ConfigureCsm) ;
+// leur distance est celle de la cascade (c.csm), sinon 0,9 x le rayon de la carte autour du joueur. Le reste est le choix de For Ever.
+float feSplit(int i){return c.csm.x>0?c.csm[i]:c.maps[i].x*.9;}
+float feVisibility(vec3 p,vec3 n,float z){
+ int i=0;while(i<4&&!(c.maps[i].z>.5&&z<=feSplit(i)))++i;
+ if(c.csm.x>0)i=min(i,3); // Claude CSM1: past the last split, For Ever keeps its last cascade (faded at the map's edge)
+ float fade=0;while(i<4){if(c.maps[i].z>.5){fade=feFade(i,p);if(fade>0)break;}++i;}
+ if(i>=4)return 1.0;
+ int j=i+1;while(j<4&&!(c.maps[j].z>.5))++j;
+ float t=clamp(z/feSplit(i),0.,1.);bool blend=j<4&&t>.95;
+ float s=pcss(i,p,n,z);
+ if(fade<1.0||blend){float sn=j<4?pcss(j,p,n,z):1.0;s=mix(sn,s,fade);if(blend)s=mix(sn,s,(1.0-t)*20.0);}
+ return s;
+}
+#endif
 float visibility(vec3 p,bool interior,vec3 n,float z) {
  if(interior)return pcss(4,p,n,z);
+#ifdef HD_SUN_LAT1
+ if((pc.flags.z&8u)!=0u)return feVisibility(p,n,z); // Claude FECASC1
+#endif
  vec3 q=shadowCoord(0,p);float edge=max(abs(q.x),abs(q.y));
  if(!(c.maps[0].z>.5&&edge<.98))return environment(p,n,z);
  // HD (Claude) S5, 5 nov 2026: same result, less work. The 40 yd band is read first; where it is fully dark and holds
@@ -198,6 +248,13 @@ float visibility(vec3 p,bool interior,vec3 n,float z) {
  // so the 160/640 yd bands are not read there.
  float near=pcss(0,p,n,z),w=smoothstep(.85,.98,edge);
  if(near==0.0&&w==0.0)return 0.0;
+#ifdef HD_SUN_CONTACT_OPT
+ // Claude CASC1 (27 nov 2026, gardé par Max) : comme les gros moteurs, une seule cascade par pixel. Quand la bande 0
+ // tient le point (poids 0), seule sa recherche est faite ; la bande 1 ne servait qu'à assombrir un peu la pénombre
+ // (min). Identique à l'œil, pas au pixel (12-18 % des pixels du sol proche changent un peu) : choix de Max.
+ // Duskwood : -0,59 ms à 0 h, -0,14 ms à 18 h. La preuve hdSunContactOpt 2 compte ces pixels contre l'original.
+ if(w==0.0)return near;
+#endif
  float env=environment(p,n,z);
  return mix(min(env,near),env,w);
 }

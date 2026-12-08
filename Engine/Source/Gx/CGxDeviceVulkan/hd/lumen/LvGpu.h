@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <cstddef>
 namespace HD::Lumen {
-enum class Kernel:uint32_t {LampSurfaces,LampVisibility,LampHalos,LampBlur,FogTemporal,EdgeOccluders,MemoryKeep,EffectGather,EffectReduce,Fog1Memory0,Fog1Memory1,Fog2Memory0,Fog2Memory1,Fog3Memory0,Fog3Memory1,MemorySeed,MemoryResolve,MemoryScatter,MemoryRealign,MemoryFill,DepthCopy,SceneComposite,WaterLamps /* Claude LV27 */,LampSurfacesOptimized,LampBlurOptimized,LampGroupLists /* Claude GPU-B : listes de lampes par carre 16x16 */,WaterLampsOptimized /* Claude EAU1 */,EffectGatherOptimized /* Claude GATHER1 */,Fog1Fast /* Claude BRUME1 */,Fog2Fast,Fog3Fast,Count};
+enum class Kernel:uint32_t {LampSurfaces,LampVisibility,LampHalos,LampBlur,FogTemporal,EdgeOccluders,MemoryKeep,EffectGather,EffectReduce,Fog1Memory0,Fog1Memory1,Fog2Memory0,Fog2Memory1,Fog3Memory0,Fog3Memory1,MemorySeed,MemoryResolve,MemoryScatter,MemoryRealign,MemoryFill,DepthCopy,SceneComposite,WaterLamps /* Claude LV27 */,LampSurfacesOptimized,LampBlurOptimized,LampGroupLists /* Claude GPU-B : listes de lampes par carre 16x16 */,WaterLampsOptimized /* Claude EAU1 */,EffectGatherOptimized /* Claude GATHER1 */,Fog1Fast /* Claude BRUME1 */,Fog2Fast,Fog3Fast,SceneCompositeBanks /* Claude BANC2 */,Count};
 // Claude G1 2026-11-05: GPU time of each kernel (timestamps), only while hdLvGpuTimes is 1 (LvClient.cpp). Nothing on screen changes.
 namespace GpuTiming {inline bool on=false,available=false;inline double ms[size_t(Kernel::Count)]{};inline uint64_t runs[size_t(Kernel::Count)]{};inline uint64_t frames=0,barriers=0,dispatches=0,surfacesSkipped=0;}
 struct alignas(16) Uniforms {std::array<std::array<float,4>,128> r{};};

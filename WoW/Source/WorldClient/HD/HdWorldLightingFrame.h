@@ -32,6 +32,12 @@ struct WorldLightInput {
 };
 void LoadWorldLightFor(const void* key, const LightParamsRec* params, float time, WorldLightOutput out);
 void BlendWorldLightFor(const void* dst, const void* src, float weight, WorldLightOutput out, WorldLightInput input);
+// PLUIE3: records one light's clear and storm luminances (before its storm blend), mixes them with the game's area-light
+// weights, then lifts the FINAL ambient so the rain light keeps hdPluieLumiere % of the clear light of the place
+void StormRecord(const void* clear, const void* storm, WorldLightInput clearIn, WorldLightInput stormIn);
+void StormMixStart();
+void StormMixBlend(float weight);
+void StormAmbientFloor(const void* key, WorldLightOutput out, float stormBlend, float sunHeight);
 void CopyWorldLightFor(const void* dst, const void* src);
 void ForgetWorldLightFor(const void* key);
 void PublishWorldLightFor(const void* key, WorldLightOutput out);

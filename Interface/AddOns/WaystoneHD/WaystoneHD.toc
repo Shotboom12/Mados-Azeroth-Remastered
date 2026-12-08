@@ -1,8 +1,10 @@
 ## Interface: 30300
 ## Title: Waystone HD
-## Notes: English HD graphics settings panel (/hd)
+## Notes: Menu Options HD facon For Ever (/hd)
 ## Author: Waystone HD
-## SavedVariables: WaystoneHDMine, WaystoneHDHeures, WaystoneHDMesures, WaystoneHDPicture
+## SavedVariables: WaystoneHDMine, WaystoneHDHeures, WaystoneHDMesures, WaystoneHDPicture, WaystoneHDLangue, WaystoneHDMode, WaystoneHDOmbres, WaystoneHDBancs
+WaystoneHD_Art.lua
 WaystoneHD.lua
 WaystoneHD_Bouton.lua
 WaystoneHD_Heures.lua
+WaystoneHD_Ombres.lua

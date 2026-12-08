@@ -124,7 +124,7 @@ namespace wxlvk::vk::pipelines::detail
     /// The most samplers the cache holds. The key below has 6 filters x 4 wrap combinations x the
     /// anisotropy bits, and the world variant of the mipmapped ones; the UI uses two or three of them,
     /// the scene perhaps a dozen and their world variants.
-    constexpr uint32_t kMaxSamplers = 64;
+    constexpr uint32_t kMaxSamplers = 256;   // Claude DLSSC1: x the world bias levels (was 64)
 
     /// The most distinct set-0 layouts: one per distinct set of sampler slots a pixel module
     /// declares. The client's modules use {0}, {0,1}, {0..3}, {0..8} and a few others; sixteen was ample.
@@ -184,6 +184,14 @@ namespace wxlvk::vk::pipelines::detail
     constexpr uint32_t kSamplerWorldBit = 0x8000u;
     static_assert((kSamplerWorldBit & kSamplerKeyMask) == 0, "the world bit is not one of the engine's");
 
+    /// Claude DLSSC1 (2026-12-07): the world variant's mip LOD bias level, bits 16-19 of the key (with the world
+    /// bit only). Level n is State::worldBiasLevels[n]: the bias each frame asks for (SetWorldMipBias) is filed
+    /// once as a level, so a new bias is a new sampler and a new key -- the set cache and the bindless table
+    /// (both keyed by the sampler key) then write the new sampler, never a stale one.
+    constexpr uint32_t kSamplerBiasShift  = 16;
+    constexpr uint32_t kSamplerBiasLevels = 16;
+    constexpr uint32_t kSamplerBiasMask   = (kSamplerBiasLevels - 1u) << kSamplerBiasShift;
+
     /// A draw of the world: its viewport's depth range ends below this (the world's is 0 .. 0.94). The
     /// interface, the text and the engine's full-screen passes draw over the whole range -- the rule
     /// the jitter follows (src/native/render/Jitter.cpp).
@@ -191,10 +199,10 @@ namespace wxlvk::vk::pipelines::detail
 
     /// The direct table from a masked key to its sampler (State::samplerByKey): the eleven key bits
     /// packed into an index, so the draw path's lookup is one load and no scan.
-    constexpr uint32_t kSamplerSlots = 2048;
+    constexpr uint32_t kSamplerSlots = 2048u * kSamplerBiasLevels;   // Claude DLSSC1: x the bias levels (was 2048)
     constexpr uint32_t SamplerSlot(uint32_t key)
     {
-        return (key & 0x1Fu) | ((key >> 4) & 0x3E0u) | ((key >> 5) & 0x400u);
+        return (key & 0x1Fu) | ((key >> 4) & 0x3E0u) | ((key >> 5) & 0x400u) | (((key & kSamplerBiasMask) >> kSamplerBiasShift) << 11);
     }
     static_assert(SamplerSlot(kSamplerKeyMask | kSamplerWorldBit) < kSamplerSlots, "every masked key has a slot");
 
@@ -554,8 +562,11 @@ namespace wxlvk::vk::pipelines::detail
         uint32_t     samplerCount           = 0;
         float        anisoMax               = 0.0f; ///< maxSamplerAnisotropy with the feature enabled, 0 without
         float        worldAniso             = 0.0f; ///< the world variant's anisotropy (WXL_VK_ANISOTROPY within anisoMax), 0 none
-        float        worldBias              = 0.0f; ///< the world variant's mip LOD bias (WXL_VK_MIP_BIAS)
-        bool         worldFilter            = false; ///< either is on: the draw path keys world samplers
+        float        worldBias              = 0.0f; ///< the native image's mip LOD bias (WXL_VK_MIP_BIAS, else -0.3): level 0
+        float        worldBiasLevels[kSamplerBiasLevels] = {}; ///< Claude DLSSC1: the bias of each level filed so far
+        uint32_t     worldBiasCount         = 0;    ///< Claude DLSSC1: levels filed (level 0 = worldBias, from Init)
+        uint32_t     worldBiasKey           = 0;    ///< Claude DLSSC1: this frame's level, already shifted into the key
+        bool         worldFilter            = false; ///< the draw path keys world samplers (anisotropy and the bias levels)
         VkSampler    samplerByKey[kSamplerSlots] = {}; ///< the draw path's lookup: by SamplerSlot(key), VK_NULL_HANDLE until made
 
         Key      skipped[kMaxSkippedKeys] = {};
@@ -950,6 +961,7 @@ namespace wxlvk::vk::pipelines::detail
     // RecordInputs.cpp: what the draw reads, decided and written before anything is bound.
     bool Textures(const Cmd& c, Draft& dr);
     bool PlanSlice(const Cmd& c, Draft& dr);
+    void MiscRow(const Cmd& c, float misc[4]);   // Claude MT6: the block's misc row (RecordInputs.cpp)
     bool DescriptorSet(const Cmd& c, Draft& dr);
     void WriteSlice(Draft& dr);
     void WritePalette(const Cmd& c, Draft& dr);

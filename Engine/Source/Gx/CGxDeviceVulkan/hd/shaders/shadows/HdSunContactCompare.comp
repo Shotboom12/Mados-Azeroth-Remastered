@@ -6,7 +6,8 @@ layout(set=0,binding=11,rgba8) uniform image2D sceneColour;
 layout(set=0,binding=13) uniform sampler2D originalContact;
 // Claude GPU1: the proof's count of differing pixels, read back by the CPU (Logs\preuve-contact.txt)
 // differ: any channel; contact: the contact value (r); sun: the PCSS sun (g).
-layout(set=0,binding=14,std430) buffer Count { uint differ; uint contact; uint sun; } proofCount;
+// Claude ADAPT1: sunMax = largest |difference| of the sun (float bits), sunOver1/sunOver8 = sun pixels off by more than 1 / 8 steps of 1/255.
+layout(set=0,binding=14,std430) buffer Count { uint differ; uint contact; uint sun; uint sunMax; uint sunOver1; uint sunOver8; } proofCount;
 
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
@@ -17,6 +18,7 @@ void main() {
     bool differs = any(notEqual(a, b));
     if (differs) atomicAdd(proofCount.differ, 1u);
     if (a.r != b.r) atomicAdd(proofCount.contact, 1u);
-    if (a.g != b.g) atomicAdd(proofCount.sun, 1u);
+    if (a.g != b.g) { float d = abs(a.g - b.g); atomicAdd(proofCount.sun, 1u); atomicMax(proofCount.sunMax, floatBitsToUint(d));
+        if (d > 1.0 / 255.0) atomicAdd(proofCount.sunOver1, 1u); if (d > 8.0 / 255.0) atomicAdd(proofCount.sunOver8, 1u); }
     imageStore(sceneColour, pixel, differs ? mismatchColour : matchColour);
 }

@@ -28,6 +28,7 @@ namespace {
 #include "shaders/MemoryFill.spv.h"
 #include "shaders/DepthCopy.spv.h"
 #include "shaders/SceneComposite.spv.h"
+#include "shaders/SceneCompositeBanks.spv.h" // Claude BANC2
 #include "shaders/WaterLamps.spv.h" // Claude LV27: lamp reflections on the water
 #include "shaders/LampSurfacesOptimized.spv.h"
 #include "shaders/LampBlurOptimized.spv.h"
@@ -39,7 +40,7 @@ namespace {
 #include "shaders/Fog3Fast.spv.h"
 
 struct Code {const uint32_t*data;size_t size;};
-constexpr Code Codes[]={{kLampSurfaces,sizeof(kLampSurfaces)},{kLampVisibility,sizeof(kLampVisibility)},{kLampHalos,sizeof(kLampHalos)},{kLampBlur,sizeof(kLampBlur)},{kFogTemporal,sizeof(kFogTemporal)},{kEdgeOccluders,sizeof(kEdgeOccluders)},{kMemoryKeep,sizeof(kMemoryKeep)},{kEffectGather,sizeof(kEffectGather)},{kEffectReduce,sizeof(kEffectReduce)},{kFog1Memory0,sizeof(kFog1Memory0)},{kFog1Memory1,sizeof(kFog1Memory1)},{kFog2Memory0,sizeof(kFog2Memory0)},{kFog2Memory1,sizeof(kFog2Memory1)},{kFog3Memory0,sizeof(kFog3Memory0)},{kFog3Memory1,sizeof(kFog3Memory1)},{kMemorySeed,sizeof(kMemorySeed)},{kMemoryResolve,sizeof(kMemoryResolve)},{kMemoryScatter,sizeof(kMemoryScatter)},{kMemoryRealign,sizeof(kMemoryRealign)},{kMemoryFill,sizeof(kMemoryFill)},{kDepthCopy,sizeof(kDepthCopy)},{kSceneComposite,sizeof(kSceneComposite)},{kWaterLamps,sizeof(kWaterLamps)},{kLampSurfacesOptimized,sizeof(kLampSurfacesOptimized)},{kLampBlurOptimized,sizeof(kLampBlurOptimized)},{kLampGroupLists,sizeof(kLampGroupLists)},{kWaterLampsOptimized,sizeof(kWaterLampsOptimized)},{kEffectGatherOptimized,sizeof(kEffectGatherOptimized)},{kFog1Fast,sizeof(kFog1Fast)},{kFog2Fast,sizeof(kFog2Fast)},{kFog3Fast,sizeof(kFog3Fast)}};
+constexpr Code Codes[]={{kLampSurfaces,sizeof(kLampSurfaces)},{kLampVisibility,sizeof(kLampVisibility)},{kLampHalos,sizeof(kLampHalos)},{kLampBlur,sizeof(kLampBlur)},{kFogTemporal,sizeof(kFogTemporal)},{kEdgeOccluders,sizeof(kEdgeOccluders)},{kMemoryKeep,sizeof(kMemoryKeep)},{kEffectGather,sizeof(kEffectGather)},{kEffectReduce,sizeof(kEffectReduce)},{kFog1Memory0,sizeof(kFog1Memory0)},{kFog1Memory1,sizeof(kFog1Memory1)},{kFog2Memory0,sizeof(kFog2Memory0)},{kFog2Memory1,sizeof(kFog2Memory1)},{kFog3Memory0,sizeof(kFog3Memory0)},{kFog3Memory1,sizeof(kFog3Memory1)},{kMemorySeed,sizeof(kMemorySeed)},{kMemoryResolve,sizeof(kMemoryResolve)},{kMemoryScatter,sizeof(kMemoryScatter)},{kMemoryRealign,sizeof(kMemoryRealign)},{kMemoryFill,sizeof(kMemoryFill)},{kDepthCopy,sizeof(kDepthCopy)},{kSceneComposite,sizeof(kSceneComposite)},{kWaterLamps,sizeof(kWaterLamps)},{kLampSurfacesOptimized,sizeof(kLampSurfacesOptimized)},{kLampBlurOptimized,sizeof(kLampBlurOptimized)},{kLampGroupLists,sizeof(kLampGroupLists)},{kWaterLampsOptimized,sizeof(kWaterLampsOptimized)},{kEffectGatherOptimized,sizeof(kEffectGatherOptimized)},{kFog1Fast,sizeof(kFog1Fast)},{kFog2Fast,sizeof(kFog2Fast)},{kFog3Fast,sizeof(kFog3Fast)},{kSceneCompositeBanks,sizeof(kSceneCompositeBanks)}};
 }
 struct Gpu::Impl {
  const WXL_VkRenderApi*api=nullptr;WXL_VkDeviceInfo dev{};WXL_VkStageContext ctx{};
@@ -131,7 +132,7 @@ bool Gpu::Supports(Kernel which)const {
 bool Gpu::Run(Kernel which,const Uniforms&uniforms,const std::array<Texture,16>&textures,Target&out,Target*second,VkExtent2D dispatch){
  if(!Supports(which)||!s_->open||!out.handle)return false;auto&slot=s_->slots[s_->ctx.frameSlot];if(slot.cursor>=Dispatches){s_->error="per-frame dispatch budget exceeded";return false;}
  VkFormat format=VK_FORMAT_R16G16B16A16_SFLOAT;
- switch(which){case Kernel::EffectGather:case Kernel::EffectGatherOptimized /* Claude GATHER1 */:case Kernel::EffectReduce:format=VK_FORMAT_R32G32B32A32_SFLOAT;break;case Kernel::MemorySeed:case Kernel::MemoryScatter:case Kernel::MemoryRealign:format=VK_FORMAT_R32_UINT;break;case Kernel::MemoryKeep:case Kernel::MemoryResolve:case Kernel::MemoryFill:case Kernel::DepthCopy:case Kernel::LampGroupLists /* Claude GPU-B */:format=VK_FORMAT_R32_SFLOAT;break;case Kernel::SceneComposite:case Kernel::WaterLamps /* Claude LV27: writes the frame */:case Kernel::WaterLampsOptimized /* Claude EAU1 */:format=VK_FORMAT_R8G8B8A8_UNORM;break;default:break;}
+ switch(which){case Kernel::EffectGather:case Kernel::EffectGatherOptimized /* Claude GATHER1 */:case Kernel::EffectReduce:format=VK_FORMAT_R32G32B32A32_SFLOAT;break;case Kernel::MemorySeed:case Kernel::MemoryScatter:case Kernel::MemoryRealign:format=VK_FORMAT_R32_UINT;break;case Kernel::MemoryKeep:case Kernel::MemoryResolve:case Kernel::MemoryFill:case Kernel::DepthCopy:case Kernel::LampGroupLists /* Claude GPU-B */:format=VK_FORMAT_R32_SFLOAT;break;case Kernel::SceneComposite:case Kernel::SceneCompositeBanks /* Claude BANC2 */:case Kernel::WaterLamps /* Claude LV27: writes the frame */:case Kernel::WaterLampsOptimized /* Claude EAU1 */:format=VK_FORMAT_R8G8B8A8_UNORM;break;default:break;}
  if(out.depth!=1||out.format!=format)return false;
  if((which==Kernel::EffectGather||which==Kernel::EffectGatherOptimized)!=(second!=nullptr))return false;
  if(((which>=Kernel::Fog1Memory0&&which<=Kernel::Fog3Memory1)||(which>=Kernel::Fog1Fast&&which<=Kernel::Fog3Fast) /* Claude BRUME1 */)&&!textures[1].view)return false;

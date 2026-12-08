@@ -238,6 +238,11 @@ float HD::ExtraLamps::DoodadLightScale(const void* model) { // Claude J1
     CVar* dayVar = s_lampsDay.load();
     float day = dayVar ? dayVar->m_floatValue : 0.0f;
     if (!(day < 1.0f)) return -1.0f; // 1 (or NaN) = Blizzard, untouched
+    // Claude LAMPE2 2026-11-29: For Ever mode (hdRendu 1) keeps Blizzard's lamps, lit at every hour like the real For Ever; the
+    // catalogue lamps among them light nothing themselves (HdLights leaves them to Lumen, which takes their colour)
+    static CVar* rendu = nullptr;
+    if (!rendu) rendu = CVar::LookupRegistered("hdRendu");
+    if (rendu && rendu->m_floatValue == 1.0f) return -1.0f;
     day = day < 0.0f ? 0.0f : day;
     {
         std::lock_guard<std::mutex> guard(s_lock);

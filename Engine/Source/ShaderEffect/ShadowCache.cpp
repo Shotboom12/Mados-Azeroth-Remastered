@@ -1,3 +1,4 @@
+#include <algorithm> // Claude CSM1
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -39,6 +40,15 @@ namespace {
     float s_refreshDegrees=.5f;
     int32_t s_nextSunBand=0;
     bool s_texelSnap=true;
+    // Claude FIN160 (29 nov 2026, hdOmbre160Fine) : la carte de 160 yd (bande 1) en double resolution. Le passage 40 -> 160 yd etait
+    // un saut de finesse x4 (4 cm -> 16 cm par pixel) : un cercle de vagues vers 40 yd qui suivait le joueur ; x2 maintenant.
+    bool s_band1Fine=true;
+    // Claude CSM1 (30 nov 2026, hdSunCsm, mode For Ever) : les 4 cartes du soleil (20 yd + 3 bandes) en cascades ajustees a la vue, comme
+    // For Ever (son shadowmask : 4 cascades de 2048 choisies par la profondeur de vue, shadowNumCascades 4). Chaque cascade = la sphere
+    // qui contient sa tranche de vue (rayon fixe tant que le champ de vision ne change pas, centre devant la camera, cale au texel :
+    // les ombres ne glissent pas quand on tourne). La 640 yd passe en 4096 (s_csmOn) : 4 marches de finesse egales (x2,5 chacune).
+    bool s_csmOn=false,s_csmActive=false,s_csmFine=false; /* Claude CSM2048: hdSunCsm4k */float s_csmTan=0,s_csmFirst=0,s_csmFar=0;
+    float s_csmSplit[4]{},s_csmRadius[4]{},s_csmAhead[4]{};C3Vector s_csmCenter[4];
     // Claude 2026-11-04 lot S3 (hdShadowFarEvery): cascaded mode only. The 640 yd cascade (band 2) is gathered, queried and
     // drawn every N frames; between them it keeps its texture, its centre (m_lastPos) and the sun it was drawn with, so
     // the matrices PostUpdate builds still match the texture. 1 = every frame, the original path.
@@ -140,11 +150,13 @@ namespace {
         n=std::sqrt(x[0]*x[0]+x[1]*x[1]+x[2]*x[2]);if(!(n>1e-6))return false;for(int i=0;i<3;++i)x[i]/=n;
         y[0]=z[1]*x[2]-z[2]*x[1];y[1]=z[2]*x[0]-z[0]*x[2];y[2]=z[0]*x[1]-z[1]*x[0];return true;
     }
-    double BandTexel(float radius){return CShadowCache::s_shadowSize&&radius>0?2.0*radius/double(CShadowCache::s_shadowSize):0.0;}
+    uint32_t BandSize(int32_t band){return (band==1&&s_band1Fine&&(!s_csmOn||s_csmFine))||(band==2&&s_csmOn&&s_csmFine)?CShadowCache::s_shadowSize*2:CShadowCache::s_shadowSize;} // Claude FIN160, CSM1
+    uint32_t CascadeSize(int32_t i){return i==0?CShadowCache::s_shadowSize:BandSize(i-1);} // Claude CSM1: cascade 0 = the 20 yd map
+    double BandTexel(float radius,uint32_t size=CShadowCache::s_shadowSize){return size&&radius>0?2.0*radius/double(size):0.0;}
     // HD: moving a band centre by a world step that is not a whole number of texels shifts every shadow edge by a
     // fraction of a texel (the shadows swim/jump while walking). Keep the centre on the light-space texel grid.
-    C3Vector SnapToTexels(const C3Vector& p,const C3Vector& sun,const C3Vector& up,float radius){
-        const double texel=BandTexel(radius);double x[3],y[3];
+    C3Vector SnapToTexels(const C3Vector& p,const C3Vector& sun,const C3Vector& up,float radius,uint32_t size=CShadowCache::s_shadowSize){
+        const double texel=BandTexel(radius,size);double x[3],y[3];
         if(!s_texelSnap||!(texel>0)||!LightAxes(sun,up,x,y))return p;
         const double u=p.x*x[0]+p.y*x[1]+p.z*x[2],v=p.x*y[0]+p.y*y[1]+p.z*y[2];
         const double du=std::floor(u/texel+.5)*texel-u,dv=std::floor(v/texel+.5)*texel-v;
@@ -190,6 +202,36 @@ void CShadowCache::ConfigureSunCache(bool enabled,float degrees){
 }
 C3Vector CShadowCache::BandSunDirection(int32_t band){return band>=0&&band<3?ReadSun(band):s_sunDir;}
 void CShadowCache::ConfigureTexelSnap(bool enabled){s_texelSnap=enabled;}
+void CShadowCache::ConfigureBand1Fine(bool enabled){if(enabled!=s_band1Fine){s_band1Fine=enabled;CShadowCache::s_recreateTextures=1;}} // Claude FIN160
+// Claude CSM1: the splits grow by the same step of texel size from one cascade to the next (texel = 2 x radius / size, the
+// radius ~ the split): q^3 = far x size0 / (first x size3). Cascade i covers from 95 % of the split before (For Ever's blend
+// zone reads the next cascade from there) to its own split. Its sphere: centre on the view axis where the near and far
+// corners of the slice are as far, or at the far end when that is beyond it (a wide view), the radius rounded up to a
+// quarter yard and kept until the view's width changes (a radius that moves makes every shadow edge swim).
+void CShadowCache::ConfigureCsm(bool on,const C3Vector& cam,const C3Vector& fwd,float tanDiag,float first,float farZ,bool fine){
+    if(on!=s_csmOn){s_csmOn=on;CShadowCache::s_recreateTextures=1;} // the far cascade's size (BandSize)
+    if(fine!=s_csmFine){s_csmFine=fine;s_csmTan=0;CShadowCache::s_recreateTextures=1;} // Claude CSM2048: new sizes, new splits
+    const bool was=s_csmActive;
+    s_csmActive=on&&GetShadowMode()>=SHADOW_VERY_HIGH&&std::isfinite(tanDiag)&&tanDiag>.05f&&tanDiag<20.0f&&first>=1.0f&&farZ>=first*4.0f;
+    if(!s_csmActive){
+        if(was){s_extDynShadow.m_radius=20.0f;for(int i=0;i<3;++i)s_extShadowBands[i].m_radius=s_bandRadius[i];}
+        for(float& s:s_csmSplit)s=0;return;
+    }
+    if(!was||std::fabs(tanDiag-s_csmTan)>1e-3f*s_csmTan||first!=s_csmFirst||farZ!=s_csmFar){
+        s_csmTan=tanDiag;s_csmFirst=first;s_csmFar=farZ;
+        double size[4],s[4];for(int i=0;i<4;++i)size[i]=double(CascadeSize(i));
+        const double q=std::cbrt(double(farZ)*size[0]/(double(first)*size[3])),t=tanDiag,t2=t*t;
+        s[0]=first;for(int i=1;i<3;++i)s[i]=s[i-1]*q*size[i]/size[i-1];s[3]=farZ;
+        for(int i=0;i<4;++i){
+            const double n=i?.95*s[i-1]:0.0,f=s[i];
+            double c=(f+n)*(1.0+t2)*.5,r;
+            if(c>=f){c=f;r=std::max(f*t,std::sqrt((f-n)*(f-n)+n*n*t2));}else r=std::sqrt((f-c)*(f-c)+f*f*t2);
+            s_csmSplit[i]=float(s[i]);s_csmRadius[i]=float(std::ceil(r*4.0)/4.0);s_csmAhead[i]=float(c);
+        }
+    }
+    for(int i=0;i<4;++i)s_csmCenter[i]=C3Vector(cam.x+fwd.x*s_csmAhead[i],cam.y+fwd.y*s_csmAhead[i],cam.z+fwd.z*s_csmAhead[i]);
+}
+bool CShadowCache::CsmSplits(float splits[4]){for(int i=0;i<4;++i)splits[i]=s_csmActive?s_csmSplit[i]:0.0f;return s_csmActive;}
 void CShadowCache::ConfigureFarEvery(int32_t every){every=every<1?1:(every>8?8:every);if(every!=s_farEvery){s_farEvery=every;s_farCounter=0;s_farValid=false;}} // Claude 2026-11-04 lot S3
 
 void CShadowCache::ConfigureFarCheck(int32_t mode) {
@@ -303,7 +345,7 @@ bool CShadowCache::IsDrawingStaticLayers() {
 }
 void CShadowCache::BandTexelPhase(int32_t band,float* u,float* v){
     *u=*v=-1.0f;if(band<0||band>2)return;auto& b=s_extShadowBands[band];
-    const double texel=BandTexel(b.m_radius);double x[3],y[3];if(!(texel>0)||!LightAxes(ReadSun(band),b.m_dir,x,y))return;
+    const double texel=BandTexel(b.m_radius,BandSize(band));double x[3],y[3];if(!(texel>0)||!LightAxes(ReadSun(band),b.m_dir,x,y))return; // Claude FIN160
     const C3Vector& p=b.m_lastPos;const double pu=(p.x*x[0]+p.y*x[1]+p.z*x[2])/texel,pv=(p.x*y[0]+p.y*y[1]+p.z*y[2])/texel;
     *u=float(pu-std::floor(pu+.5));*v=float(pv-std::floor(pv+.5));
 }
@@ -761,7 +803,7 @@ void CShadowCache::GatherBands(CShadowCacheQueryData& data, const C3Vector& pos,
     s_drawFarReference = false;
     s_splitCheckFrame = false;
     const bool staticActive = s_staticEnabled && !s_staticRejected && s_staticKey && s_farEvery == 1 && !s_farCheckMode
-        && !CShaderEffect::s_usePcfFiltering && GetShadowMode() == SHADOW_VERY_HIGH;
+        && !CShaderEffect::s_usePcfFiltering && GetShadowMode() == SHADOW_VERY_HIGH && !s_csmActive; // Claude CSM1: layers keyed on a centre that no longer follows the view
     if (staticActive != s_staticActive) InvalidateStaticLayers();
     s_staticActive = s_collectStatic = staticActive;
 #endif
@@ -794,10 +836,11 @@ void CShadowCache::GatherBands(CShadowCacheQueryData& data, const C3Vector& pos,
             data.m_radius[i] = band.m_radius;
 
             if (!band.m_updateCount) {
-                band.m_pos = SnapToTexels(pos, RenderSun(i), band.m_dir, band.m_radius); // HD: hdShadowTexelSnap (was: pos)
+                band.m_pos = SnapToTexels(pos, RenderSun(i), band.m_dir, band.m_radius, BandSize(i)); // HD: hdShadowTexelSnap (was: pos)
             }
 
             data.m_pos[i] = band.m_pos;
+            data.m_fadePos[i] = band.m_pos; // Claude CSM1
 
             float step;
             uint32_t row;
@@ -817,8 +860,8 @@ void CShadowCache::GatherBands(CShadowCacheQueryData& data, const C3Vector& pos,
             data.m_bounds[i][2] = row * step - data.m_radius[i];
             data.m_bounds[i][3] = step + data.m_bounds[i][2];
 
-            data.m_bounds[i][1] = data.m_radius[i] * 2.0f * (ceil(CShadowCache::s_shadowSize / (data.m_radius[i] + data.m_radius[i]) * data.m_bounds[i][1]) / CShadowCache::s_shadowSize);
-            data.m_bounds[i][3] = ceil(CShadowCache::s_shadowSize / (2.0f * data.m_radius[i]) * data.m_bounds[i][3]) / CShadowCache::s_shadowSize * (data.m_radius[i] + data.m_radius[i]);
+            data.m_bounds[i][1] = data.m_radius[i] * 2.0f * (ceil(float(BandSize(i)) / (data.m_radius[i] + data.m_radius[i]) * data.m_bounds[i][1]) / float(BandSize(i))); // Claude FIN160: was s_shadowSize
+            data.m_bounds[i][3] = ceil(float(BandSize(i)) / (2.0f * data.m_radius[i]) * data.m_bounds[i][3]) / float(BandSize(i)) * (data.m_radius[i] + data.m_radius[i]); // Claude FIN160
 
             float scale = 0.5f / data.m_radius[i];
             data.m_texBounds[i][0] = data.m_bounds[i][0] * scale + 0.5f;
@@ -915,7 +958,12 @@ void CShadowCache::GatherBands(CShadowCacheQueryData& data, const C3Vector& pos,
             band.m_pos.x = floor(invCell * band.m_pos.x) * cell;
             band.m_pos.y = floor(band.m_pos.y * invCell) * cell;
             band.m_pos.z = floor(band.m_pos.z * invCell) * cell;
-            band.m_pos = SnapToTexels(band.m_pos, sun, band.m_dir, band.m_radius); // HD: hdShadowTexelSnap
+            band.m_pos = SnapToTexels(band.m_pos, sun, band.m_dir, band.m_radius, BandSize(i)); // HD: hdShadowTexelSnap
+            data.m_fadePos[i] = band.m_pos; // Claude CSM1: the casters' fade stays measured from the player
+            if (s_csmActive) { // Claude CSM1: cascade i + 1, its sphere around the view slice, on its own texel grid
+                band.m_radius = data.m_radius[i] = s_csmRadius[i + 1];
+                band.m_pos = SnapToTexels(s_csmCenter[i + 1], sun, band.m_dir, band.m_radius, BandSize(i));
+            }
 
             C3Vector querySun = sun;
 #ifdef WOWDECOMP_VULKAN
@@ -940,9 +988,11 @@ void CShadowCache::GatherBands(CShadowCacheQueryData& data, const C3Vector& pos,
             CShadowCache::s_frustumCallback(data.m_frustums[i], data.m_matrices[i], band.m_dir, data, i, querySun);
             data.m_frustums[i].Extents(data.m_extents[i]);
 
-            data.m_useCullFrustum[i] = useCullFrustum;
+            // Claude CSM1: no casters left out for being inside the map before. A pixel takes its cascade by view depth, so
+            // the map before does not hold every pixel inside its box: each cascade keeps all its casters, as For Ever's.
+            data.m_useCullFrustum[i] = s_csmActive ? 0 : useCullFrustum;
 
-            if (useCullFrustum) {
+            if (data.m_useCullFrustum[i]) {
                 data.m_cullFrustums[i] = frustum;
             }
 
@@ -997,7 +1047,7 @@ static bool RenderCachedShadowBand(CShadowCacheQueryData& data, int32_t bandInde
     if (oldDepth) return false;
 
     auto& layer = s_staticLayers[bandIndex];
-    const uint32_t size = CShadowCache::s_shadowSize;
+    const uint32_t size = BandSize(bandIndex); // Claude FIN160 (was s_shadowSize)
     CGxTex* colour = ShadowCheckTarget(layer.colour, size, GxTex_R32F);
     CGxTex* depth = ShadowCheckTarget(layer.depth, size, GxTex_D24X8);
     CGxTex* workingDepth = ShadowCheckTarget(s_staticWorkingDepth, size, GxTex_D24X8);
@@ -1456,7 +1506,10 @@ void CShadowCache::PostUpdate() {
         CShadowBand& band = CShadowCache::s_extShadowBands[i];
 
         CShadowCache::s_matrixCallback(band.m_lastPos, band.m_radius, matrix, band.m_dir, i, ReadSun(i));
-        matrix = matrix * scale * translate;
+        C44Matrix bandTranslate; // Claude FIN160: the half texel of this band's own size
+        C3Vector bandOffset(0.5f / float(BandSize(i)), 0.5f / float(BandSize(i)), 0.0f);
+        bandTranslate.Translate(bandOffset);
+        matrix = matrix * scale * bandTranslate;
 
         CShadowCache::s_shadowMatrices[3 + 3 * i].x = matrix.a0;
         CShadowCache::s_shadowMatrices[3 + 3 * i].y = matrix.b0;
@@ -1687,10 +1740,11 @@ void CShadowCache::Init() {
         if (CShadowCache::s_shadowMode > SHADOW_MEDIUM) {
             for (uint32_t i = 0; i < 3; i++) {
                 CShadowBand& band = CShadowCache::s_extShadowBands[i];
-                band.m_textures[0] = TextureCreate(GxTex_2d, size, size, 0, format, format, flags, nullptr, ShadowCacheTextureCallback, "ShadowCache", 0);
+                const uint32_t bandSize = BandSize(int32_t(i)); // Claude FIN160 (was size)
+                band.m_textures[0] = TextureCreate(GxTex_2d, bandSize, bandSize, 0, format, format, flags, nullptr, ShadowCacheTextureCallback, "ShadowCache", 0);
 
                 if (CShadowCache::s_shadowMode < SHADOW_VERY_HIGH) {
-                    band.m_textures[1] = TextureCreate(GxTex_2d, size, size, 0, format, format, flags, nullptr, ShadowCacheTextureCallback, "ShadowCache", 0);
+                    band.m_textures[1] = TextureCreate(GxTex_2d, bandSize, bandSize, 0, format, format, flags, nullptr, ShadowCacheTextureCallback, "ShadowCache", 0);
                 }
 
                 band.m_radius = CShadowCache::s_bandRadius[i];
@@ -1752,8 +1806,22 @@ int32_t CShadowCache::Update(const C3Vector& pos, int32_t useCullFrustum) {
     data.m_pos[0] = pos;
 
     float texel = 1.0 / size;
+    if (s_texelSnap) {
+        // Claude CALE20 (29 nov 2026, hdShadowTexelSnap) : Blizzard arrondissait la position au 1/2048 de yard, pas au pixel de cette
+        // carte (40 yd / 2048 = 2 cm) : la carte de 20 yd glissait d'une fraction de pixel a chaque pas et le bord des ombres proches
+        // ondulait. Calee sur sa propre grille, comme les bandes.
+        CShadowCache::s_extDynShadow.m_lastPos = SnapToTexels(pos, CShadowCache::s_sunDir, CShadowCache::s_extDynShadow.m_dir, radius);
+        data.m_pos[0] = CShadowCache::s_extDynShadow.m_lastPos;
+    } else {
     CShadowCache::s_extDynShadow.m_lastPos.x = floor(size * CShadowCache::s_extDynShadow.m_lastPos.x + 0.5) * texel;
     CShadowCache::s_extDynShadow.m_lastPos.y = floor(CShadowCache::s_extDynShadow.m_lastPos.y * size + 0.5) * texel;
+    }
+    data.m_fadePos[0] = data.m_pos[0]; // Claude CSM1
+    if (s_csmActive) { // Claude CSM1: cascade 0, the first slice of the view (the interior map shares its box)
+        radius = data.m_radius[0] = CShadowCache::s_extDynShadow.m_radius = s_csmRadius[0];
+        CShadowCache::s_extDynShadow.m_lastPos = SnapToTexels(s_csmCenter[0], CShadowCache::s_sunDir, CShadowCache::s_extDynShadow.m_dir, radius);
+        data.m_pos[0] = CShadowCache::s_extDynShadow.m_lastPos;
+    }
 
     CGxTex* depthTarget = nullptr;
 

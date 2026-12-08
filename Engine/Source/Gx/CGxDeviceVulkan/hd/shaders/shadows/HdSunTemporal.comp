@@ -1,0 +1,38 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#define HD_SUN_ROT // binding 13 (sceneAlbedo) is declared under it; here it is last frame's history
+#include "HdSunCommon.glsl"
+// Claude TEMP1, 27 nov 2026 (identique a l'oeil, hdSunTemporal) : la passe demi (DEMI1) ne calcule plus qu'un pixel demi sur deux
+// par image, en damier (la parite change a chaque image). Cette passe donne aux autres la valeur de l'image d'avant, reprojetee
+// avec la camera d'avant (meme genre, meme profondeur a 3 % pres, comme DEMI1), gardee entre le plus petit et le plus grand des
+// quatre voisins frais du meme genre et de la meme profondeur (une ombre qui bouge au vent ne laisse pas de trainee). Sans
+// historique valable, la moyenne de ces voisins ; sans voisin non plus, le pixel est marque (genre .1) et la passe pleine le
+// calcule en entier. L'historique (image a part, RGBA8) garde soleil, genre et profondeur (log2, 16 bits dans b et a).
+// Liaisons : 9 l'image demi (lue aux pixels frais), 10 la meme (ecrite aux autres), 11 l'historique de cette image, 13 celui d'avant.
+vec2 encodeDepth(float z){uint e=z>0?uint(clamp((log2(z)+4.0)/16.0,0.0,1.0)*65535.0+.5):0u;return vec2(float(e>>8),float(e&255u))/255.0;}
+float decodeDepth(vec2 v){uint e=uint(v.x*255.0+.5)*256u+uint(v.y*255.0+.5);return e==0u?0.0:exp2(float(e)/65535.0*16.0-4.0);}
+void main(){
+ ivec2 h=ivec2(gl_GlobalInvocationID.xy),hmax=(imageSize(contactTarget)+1)/2-1;
+ if(any(greaterThan(h,hmax)))return;
+ ivec2 px=h*2;float z=linearDepth(px);vec2 ez=encodeDepth(z);
+ if(((h.x+h.y+int(c.temporal.x))&1)==0){vec4 t=texelFetch(contactSource,h,0);imageStore(sceneColour,h,vec4(t.r,t.g,ez));return;}
+ if(z<=0){imageStore(contactTarget,h,vec4(1,0,0,1));imageStore(sceneColour,h,vec4(1,0,ez));return;}
+ float code;{vec4 lo=texelFetch(lowEndpoint,px,0),hi=texelFetch(highEndpoint,px,0);bool over=overRecord(px,lo,hi,z),loose=!over&&looseGrass(px,lo,hi,z);
+  code=over?.25:loose?.5:lo.a<0?1.0:.75;}
+ float range=max(.05,z*.03),lo=1,hi=0,acc=0;int count=0;
+ [[unroll]] for(int k=0;k<4;++k){ivec2 q=h+(k<2?ivec2(k*2-1,0):ivec2(0,k*2-5));if(any(lessThan(q,ivec2(0)))||any(greaterThan(q,hmax)))continue;
+  vec4 t=texelFetch(contactSource,q,0);if(abs(t.g-code)>.01)continue;if(abs(linearDepth(q*2)-z)>range)continue;
+  lo=min(lo,t.r);hi=max(hi,t.r);acc+=t.r;++count;}
+ float hist=0,weight=0;
+ if(c.temporal.y>.5){vec3 p=pointAt((vec2(px)+.5)*c.screen.xy,z);vec4 q=p.x*c.reproj[0]+p.y*c.reproj[1]+p.z*c.reproj[2]+c.reproj[3];
+  if(q.w>.01){vec2 ndc=q.xy/q.w,uv=vec2(ndc.x*.5+.5,.5-ndc.y*.5)/c.rect.zw+c.rect.xy+c.temporal.zw*c.screen.xy;
+   vec2 f=(uv/c.screen.xy-.5)*.5;ivec2 b=ivec2(floor(f));vec2 w=f-vec2(b);float prange=max(.05,q.w*.03);
+   [[unroll]] for(int k=0;k<4;++k){ivec2 o=ivec2(k&1,k>>1),t2=b+o;float bw=(o.x==1?w.x:1-w.x)*(o.y==1?w.y:1-w.y);
+    if(bw<=0||any(lessThan(t2,ivec2(0)))||any(greaterThan(t2,hmax)))continue;
+    vec4 t=texelFetch(sceneAlbedo,t2,0);if(abs(t.g-code)>.01)continue;if(abs(decodeDepth(t.ba)-q.w)>prange)continue;hist+=t.r*bw;weight+=bw;}}}
+ float s=1,outCode=code;
+ if(weight>.05){s=hist/weight;if(count>0)s=clamp(s,lo,hi);}
+ else if(count>0)s=acc/float(count);
+ else outCode=.1;
+ imageStore(contactTarget,h,vec4(s,outCode,0,1));imageStore(sceneColour,h,vec4(s,outCode,ez));}

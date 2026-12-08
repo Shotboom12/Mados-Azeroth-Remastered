@@ -256,8 +256,14 @@ struct Config
     float fireStrength = 1.0f;
     float lampIndoors = 1.0f;
     float lampLight = 2.0f;
+    float lampsAlwaysOn = 0.0f; // Claude LAMPE1 2026-11-28: 1 = world lamps, windows, lanterns and far lights lit at every hour (like Blizzard); 0 = by the clock
     float lampDayLight = 0.0f; // Claude J1 2026-11-05: outdoor catalogue lamps off by day (was 0.35 for every lamp); indoor lamps always on
     float lampShadows = 1.0f;
+    // Claude LAMPE2 2026-11-29: with LampsAlwaysOn (For Ever mode) the lamp shadows follow the light of the moment (SceneLight):
+    // none at or above LampShadowDayLight, full at or below LampShadowNightLight, a smooth rise in between (dusk, dawn, dark places)
+    // measured at Goldshire 29 nov (hdLvLampInfo): 0.329 at noon, 0.105 at midnight
+    float lampShadowDayLight = 0.28f;
+    float lampShadowNightLight = 0.13f;
     float carriedShadows = 0.0f;
     float nightDarkness = 0.7f;
     float windowLight = 2.0f;

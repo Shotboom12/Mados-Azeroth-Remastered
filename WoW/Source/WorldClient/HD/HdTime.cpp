@@ -15,6 +15,7 @@ namespace {
     HD::DayNightMath::Clock s_dayClock;
     bool s_dayEnabled=false;float s_visualDay=0;uint64_t s_dayFrame=0;
     CVar* s_hdShadowTexelSnap=nullptr;
+    CVar* s_hdOmbre160Fine=nullptr; // Claude FIN160
     CVar* s_hdShadowCasterFade=nullptr;
     CVar* s_hdFogContinuousFlags=nullptr;
     CVar* s_hdShadowSunRefresh=nullptr;
@@ -32,6 +33,7 @@ namespace {
         s_hdFogContinuousFlags=CVar::Register("hdFogContinuousFlags","HD: 1 blends fog shadow/relative-height features continuously; 0 diagnostic original flags",1,"1",nullptr,CATEGORY_GRAPHICS,false,nullptr,false);
         s_hdShadowCasterFade=CVar::Register("hdShadowCasterFade","HD: 1 = bushes and trees stay in the near shadow maps (their shadows no longer blink as you move), 0 = original",1,"1",nullptr,CATEGORY_GRAPHICS,false,nullptr,false);
         s_hdShadowTexelSnap=CVar::Register("hdShadowTexelSnap","HD: 1 = shadow map centres stay on the texel grid (shadows no longer swim when you move), 0 = original",1,"1",nullptr,CATEGORY_GRAPHICS,false,nullptr,false);
+        s_hdOmbre160Fine=CVar::Register("hdOmbre160Fine","HD (Claude FIN160): 1 = la carte d'ombre de 160 yd en double resolution (plus de cercle de vagues vers 40 yd), 0 = taille d'origine",1,"1",nullptr,CATEGORY_GRAPHICS,false,nullptr,false);
         s_hdShadowSunRefresh=CVar::Register("hdShadowSunRefresh","HD: refresh real-sun cached maps after this angle in degrees (.01..5)",1,"0.5",nullptr,CATEGORY_GRAPHICS,false,nullptr,false);
         s_hdShadowFarEvery=CVar::Register("hdShadowFarEvery","HD: cascaded shadows (extShadowQuality 5): redraw the 640 yd cascade every N frames (1 = every frame, original; 2..8; default 4 = Max base setting, Claude DEF1)",1,"4",nullptr,CATEGORY_GRAPHICS,false,nullptr,false);
         s_hdWeatherBlendHalfLife=CVar::Register("hdWeatherBlendHalfLife","HD: visual weather blend half-life in seconds (deprecated: native weather always used by this kit)",1,"0",nullptr,CATEGORY_GRAPHICS,false,nullptr,false);
@@ -97,6 +99,7 @@ float HD::ShadowMinElevation() {
 
 // HD: the render cache reads these once at CShadowQuery::Update, not for every tile/vertex.
 bool HD::ShadowCasterFade(){RegisterCVars();return !s_hdShadowCasterFade||s_hdShadowCasterFade->m_intValue!=0;}
+bool HD::ShadowBand1Fine(){RegisterCVars();return !s_hdOmbre160Fine||s_hdOmbre160Fine->m_intValue!=0;} // Claude FIN160
 bool HD::ShadowTexelSnap(){RegisterCVars();return !s_hdShadowTexelSnap||s_hdShadowTexelSnap->m_intValue!=0;}
 int32_t HD::ShadowFarEvery(){RegisterCVars();const int32_t v=s_hdShadowFarEvery?s_hdShadowFarEvery->m_intValue:1;return v<1?1:(v>8?8:v);} // Claude 2026-11-04 lot S3
 float HD::ShadowSunRefreshDegrees(){RegisterCVars();float v=s_hdShadowSunRefresh?s_hdShadowSunRefresh->m_floatValue:.5f;return std::isfinite(v)?std::clamp(v,.01f,5.f):.5f;}

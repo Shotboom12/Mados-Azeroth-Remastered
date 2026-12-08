@@ -11,6 +11,10 @@ struct Controls {
  int lampView=0; // Claude LV11: hdLvLampView, 1 = lamp diagnostic view on the lit surfaces
  int lampOpt=0,lampOptCheck=0;
  int cubeAside=1; // Claude CPU-A hdLvCubeAside: 0 inline, 1 the cubes' replays on the replay thread, 2 proof, 3 control
+ int fogQuarter=0; // Claude BRUME2 hdLvFogQuarter: 1 = fog and halos at 1/4 resolution per axis with the steps of hdLvQuality (2 = 24, 3 = 32), 0 = 1/2 (quality 1 is always 1/4)
+ int bankCeiling=0; // Claude PLAFOND1 (2026-12-05) hdLvBancsPlafond: For Ever exact, 1 = Lumenveil's fog ceiling (the banks' top fades when the camera is high above the ground under it), 0 = never (the banks do not depend on the camera)
+ float bankLight=1; // Claude BANCSOMBRE (2026-11-30, demande de Max) hdLvBancSombre in percent: the Lumenveil banks' light x (1 - %/100), For Ever exact only; the For Ever fog is never touched
+ int banksOnly=0; // Claude BANC1: For Ever exact (hdRendu 1) + hdLvBancs 1 = only the Lumenveil fog banks, drawn after the For Ever fog
  int fogFast=1; // Claude BRUME1 hdBrume1: 1 = the fog march without what is worth nothing (same image), 0 = before
  int cubeSkin=1; // Claude ANIM1 hdLvCubeSkin: 1 = each unit animated once a frame for the lamp cubes, 0 = before (animated per face), 2 proof, 3 control
  int cubePersos=1; // Claude MESURE hdLvCubePersos: 0 = no unit drawn in the lamp cubes (their shadows gone), to measure the cost
@@ -27,6 +31,7 @@ struct Controls {
  // Claude LV24: hdLvLampCubeNearZ, yards left out of the cube's up and down faces only (0 = hdLvLampCubeNear, LV23 exact);
  // hdLvLampCubeProbe: each new value writes the nearest lamp's cube to Logs\lumen-cube-N.bin/.txt (measure only, 0 at every start).
  float lampCubeNearZ=0;int lampCubeProbe=0;float lampSource=1; // Claude LV39: hdLvLampSource, 0 hard .. 4
+int lampAdapt=1,lampHalf=1,lampTemporal=0,lampPcf=1; /* Claude LAMPEPCF1: hdLvLampPcf */ /* Claude TEMP1 */ // Claude DEMI1 // Claude ADAPT1: hdLvLampAdapt
  float carrierClear=1.2f; // Claude LV39: hdLvCarrierClear
  // Claude LV25: hdLvLampCubeCull, the cube drawn with each draw's own face culling (its material's): 0 = both faces (LV24),
  // 1 = own culling, 2 = own culling with the front face reversed (the cube views' winding). A lamp sees its lantern from inside.

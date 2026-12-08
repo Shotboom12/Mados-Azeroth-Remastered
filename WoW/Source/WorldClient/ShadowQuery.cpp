@@ -279,7 +279,7 @@ namespace {
         const bool skip = onSlope && (bigOn || (buriedOn && buried >= buriedLimit));
         if (s_hdBigRockFile) {
             const C3Vector& c = doodad->m_sphere.c;
-            const C3Vector& o = data.m_pos[band];
+            const C3Vector& o = data.m_fadePos[band]; // Claude CSM1
             const float dx = c.x - o.x, dy = c.y - o.y;
             const char* name = model->m_shared ? model->m_shared->m_fileName : "?";
             std::fprintf(s_hdBigRockFile, "bande %d | rayon %6.1f yd | a %6.0f yd | enterre %3.0f %% | pente %4.2f | vegetation %s | %s | %s\n", band, radius, std::sqrt(dx * dx + dy * dy), buried * 100.0f, slope, leaves ? "oui" : "non", skip ? "RETIRE" : "garde ", name);
@@ -1244,6 +1244,7 @@ void CShadowQuery::Update() {
     }
     CShadowCache::ConfigureSunCache(true, HD::ShadowSunRefreshDegrees()); // HD (AR1: real-sun cache always)
     CShadowCache::ConfigureTexelSnap(HD::ShadowTexelSnap()); // HD: hdShadowTexelSnap
+    CShadowCache::ConfigureBand1Fine(HD::ShadowBand1Fine()); // Claude FIN160: hdOmbre160Fine
     CShadowCache::ConfigureFarEvery(HD::ShadowFarEvery()); // Claude 2026-11-04 lot S3: hdShadowFarEvery
 #ifdef WOWDECOMP_VULKAN
     CShadowCache::ConfigureFarCheck(s_farShadowCheck && HD::VulkanShadows::FullCasters()
@@ -1296,6 +1297,21 @@ void CShadowQuery::Update() {
             CShadowCache::s_needsRebuild = 1;
         }
     }
+#ifdef WOWDECOMP_VULKAN
+    { // Claude CSM1 (hdSunCsm, For Ever mode): the view the cascades follow. The width of the view is the widest far corner
+      // of this frame's frustum (tan of its half diagonal); the near corners are left out (float cancellation that close).
+        float first = 0.0f, farZ = 0.0f;
+        bool fine = false; // Claude CSM2048
+        const bool csm = HD::VulkanShadows::CsmWanted(first, farZ, fine);
+        const C3Vector cam = CWorldScene::s_activeWorldView, fwd = CWorldScene::camVec;
+        float t2 = 0.0f;
+        for (const C3Vector& k : CWorldScene::s_frustumCorners) {
+            const float x = k.x - cam.x, y = k.y - cam.y, zz = k.z - cam.z, d = x * fwd.x + y * fwd.y + zz * fwd.z;
+            if (d > 10.0f) t2 = std::max(t2, (x * x + y * y + zz * zz - d * d) / (d * d));
+        }
+        CShadowCache::ConfigureCsm(csm, cam, fwd, std::sqrt(t2), first, farZ, fine);
+    }
+#endif
     CShadowCache::Update(viewer, useCullFrustum);
     if (s_hdBigRockFile) { // Claude 2026-11-08 lot RM4
         std::fclose(s_hdBigRockFile);
@@ -1564,7 +1580,7 @@ static void HdGpuFixedEnd(CShadowCacheQueryData& data) {
         fromBand = HD::VulkanShadows::FullCasters();
 #endif
         if (fromBand) {
-            const C3Vector& c = data.m_pos[b];
+            const C3Vector& c = data.m_fadePos[b]; // Claude CSM1: the fade origin (the player), not the map centre
             in.pos[0] = c.x; in.pos[1] = c.y; in.pos[2] = c.z;
             const bool casterFade = HD::ShadowCasterFade();
             in.fadeMode = casterFade && b == 0 ? 2u : 1u;
@@ -2378,7 +2394,7 @@ bool CWorldScene::IsBeyondFadeDistance(const C3Vector& position, uint32_t fadeLe
 static bool ShadowBeyondFade(const CShadowCacheQueryData& data, int32_t band, const C3Vector& position, uint32_t fadeLevel) {
 #ifdef WOWDECOMP_VULKAN
     if (HD::VulkanShadows::FullCasters()) {
-        const C3Vector& centre = data.m_pos[band];
+        const C3Vector& centre = data.m_fadePos[band]; // Claude CSM1: the player, also with the cascades
         float dx = position.x - centre.x;
         float dy = position.y - centre.y;
         float dz = position.z - centre.z;

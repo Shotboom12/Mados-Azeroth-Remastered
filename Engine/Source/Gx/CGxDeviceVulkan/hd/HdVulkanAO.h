@@ -14,6 +14,11 @@ struct Settings {
     float radius = 1.0f, strength = .85f;
     uint32_t quality = 1; // HD: XeGTAO low 1x2, medium 2x2, high 3x3, ultra 9x3
     bool temporal = false; // HD (Claude): accumulate over frames with camera reprojection (cvar default on)
+    // Claude SSAO1: hdAOSsao 1 = For Ever's occlusion (ASSAO quality 2) in place of XeGTAO, same depth levels, blur, history, apply.
+    // For Ever's SSAOSettings.db2, record 116 (the one its LightParams use): 0.1, 1, 2, 1, 3, 3, 1, 0, read as horizon threshold,
+    // ?, blur passes, radius, multiplier, power, clamp, detail (the column names are not in the file).
+    bool ssao = false;
+    float ssaoMultiplier = 3, ssaoPower = 3, ssaoHorizon = .1f, ssaoClamp = 1, ssaoDetail = 0;
     // Extra PROJECTION jitter only, in full-resolution pixels. ctx.viewport already includes
     // wxl's placement jitter and D3D9 centre shift; never pass either a second time here.
     float extraJitterX = 0, extraJitterY = 0;
@@ -64,7 +69,11 @@ class Effect {
 public:
     bool Init(const WXL_VkRenderApi* api);
     bool Resize(uint32_t fullWidth, uint32_t fullHeight, bool halfResolution = false);
+    // Claude AOAMB1: Record works out the AO (passes 0-9) and keeps its apply pass (10) for RecordApply, later in the frame,
+    // unless the sun's apply pass took the AO (TakeFused) and put it on the ambient part itself.
     bool Record(const WXL_VkStageContext& ctx, const Settings& settings);
+    bool RecordApply(const WXL_VkStageContext& ctx, bool taken);
+    bool Pending(uint64_t serial, VkImageView& ao, VkImageView& z0) const;
     bool Shutdown(uint64_t completedSerial);
     uint64_t LastUsed() const;
     uint64_t ImageAllocations() const;
@@ -83,6 +92,10 @@ private:
 bool Init();
 void Resize();
 void Record(const WXL_VkStageContext& ctx);
+// Claude AOAMB1 (hdAOAmbiance, For Ever mode): the AO of frame `serial`, worked out before the sun's apply pass. True once per
+// frame, and only when that pass may take it: the caller then MUST put it in (its apply pass), the AO's own pass is skipped.
+struct Fused {VkImageView ao = VK_NULL_HANDLE, z0 = VK_NULL_HANDLE; float strength = 0; bool half = false;};
+bool TakeFused(uint64_t serial, Fused& out);
 bool Shutdown();
 void SetSubpixelOffset(float x, float y);
 }

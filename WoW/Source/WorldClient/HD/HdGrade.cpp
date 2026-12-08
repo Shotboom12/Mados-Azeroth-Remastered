@@ -245,6 +245,13 @@ float4 main(float2 vpos : VPOS) : COLOR0 {
         float time = HD::DayNightBandTime(info.m_dayProgression * 2880.0f);
         float storm = Clamp(info.m_stormBlend, 0.0f, 1.0f);
         AddLight(luts, lights.m_data[0], time, storm, 1.0f);
+        // ZONESH (lot H): For Ever's zone lights, between the global light and the circles (DayNight::DoAreaLights)
+        const LightRec* zones[5];
+        float zoneWeights[5];
+        for (int32_t i = 0, n = HD::ForeverZonesHere(zones, zoneWeights); i < n; i++) {
+            luts.Scale(1.0f - zoneWeights[i]);
+            AddLight(luts, zones[i], time, storm, zoneWeights[i]);
+        }
 
         struct Near { const LightRec* light; float distSq; float weight; };
         Near nearLights[32];
@@ -427,6 +434,10 @@ float HD::ForeverIntensityHere() {
         return HD::ForeverIntensityAt(light, 0, time) * (1.0f - storm) + HD::ForeverIntensityAt(light, 2, time) * storm;
     };
     float value = one(lights.m_data[0]);
+    // ZONESH (lot H): For Ever's zone lights, between the global light and the circles (DayNight::DoAreaLights)
+    const LightRec* zones[5];
+    float zoneWeights[5];
+    for (int32_t i = 0, n = HD::ForeverZonesHere(zones, zoneWeights); i < n; i++) value += (one(zones[i]) - value) * zoneWeights[i];
     struct Near { const LightRec* light; float distSq; float weight; };
     Near nearLights[32];
     int32_t count = 0;

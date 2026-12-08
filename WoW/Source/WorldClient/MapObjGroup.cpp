@@ -1558,8 +1558,11 @@ void CMapObjGroup::Clear() {
 
 // VERIFY: ed59eece manual
 // OFFSET: 0x007CBF40
+void HdLiquidForgetGroup(const CMapObjGroup* group);   // Claude FUITE1 (LiquidGeomFactories.cpp)
+
 CMapObjGroup::~CMapObjGroup() {
     this->Clear();
+    HdLiquidForgetGroup(this);   // Claude FUITE1
 }
 
 // VERIFY: 0c68f770 auto

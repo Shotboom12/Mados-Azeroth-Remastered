@@ -11,7 +11,11 @@ struct Image {VkImage image=VK_NULL_HANDLE;VkImageView view=VK_NULL_HANDLE;VkFor
 struct Frame {
     VkCommandBuffer cmd=VK_NULL_HANDLE;
     Image color,depth,motion,output;   // color/depth/motion SHADER_READ_ONLY_OPTIMAL, output GENERAL (NVIDIA's states)
-    uint32_t quality=1;                // hdFSRQuality: 0 DLAA, 1 Quality, 2 Balanced, 3 Performance
+    Image bias;                        // Claude DLSSC1: R8 transparency mask at the render size (the FSR pass's reactive
+                                       // mask, AMD's formula), SHADER_READ_ONLY_OPTIMAL; NVIDIA's "bias current colour"
+                                       // (1 = this pixel's history is not trusted: particles, spells, animated textures).
+                                       // No view = no mask.
+    uint32_t quality=1;                // hdFSRQuality: 0 DLAA, 1 Quality, 2 Balanced, 3 Performance, 4 Ultra Performance
     float jitterX=0,jitterY=0;         // render pixels, the convention the FSR pass hands to FSR
     float mvScaleX=1,mvScaleY=1;       // UV motion to render pixels
     float milliseconds=16.6667f;

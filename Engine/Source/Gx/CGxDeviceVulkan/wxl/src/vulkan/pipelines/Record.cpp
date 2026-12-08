@@ -33,6 +33,7 @@
 #ifdef WOWDECOMP_FSR
 #include <initializer_list>
 #include <cstdio>
+#include <cstdlib>
 namespace {
 // DIAG M2 (Claude, 2026-10-31): names the programs that make a frame unsafe (each distinct reason+vs+ps logged once, 64 max).
 void FsrUnsafeNote(const char*why,const wxlvk::draw::Cmd&c,const wxlvk::vk::pipelines::detail::PipelineEntry*entry,unsigned mode,unsigned blend,int colorWrite){
@@ -64,7 +65,7 @@ void FsrModelNote(const wxlvk::draw::Cmd&c,unsigned bits,int mode,const char*why
 void FsrGrassNote(const wxlvk::draw::Cmd&c,unsigned bits,int mode){
  static unsigned long long seen[96];static unsigned count=0;
  const bool scope=HD::Fsr::Rigid::GrassScope();const bool owner=HD::Fsr::Rigid::MotionOwner()!=0;
- const char*why=!owner?(scope?"grass scope without owner (M4 off or not collecting)":"no grass scope (draw outside CDetailDoodad scope)"):!scope?"owner but not grass scope":!c.vertexRows?"no vertex rows":!c.depthWrite||!c.depthTest?"no depth write/test":c.blend>1?"blended (blend > 1)":!c.colorWrite?"no colour write":c.topology!=3?"not triangle list":"ok (or viewport/vs family, see values)";
+ const char*why=!owner?(scope?"grass scope without owner (M4 off or not collecting)":"no grass scope (draw outside CDetailDoodad scope)"):!scope?"owner but not grass scope":!c.vertexRows?"no vertex rows":!c.depthWrite||!c.depthTest?"no depth write/test":(c.blend>1&&!(bits&64u))?"blended (blend > 1)":!c.colorWrite?"no colour write":c.topology!=3?"not triangle list":"ok (or viewport/vs family, see values)";
  unsigned long long h=1469598103934665603ULL;for(const char*t:{(const char*)c.vs,(const char*)c.ps,why})for(const char*q=t;q&&*q;++q){h^=(unsigned char)*q;h*=1099511628211ULL;}h^=unsigned(mode+1)*131u+bits*7u+c.blend*977u+unsigned(c.depthWrite)*3u;
  for(unsigned i=0;i<count;++i)if(seen[i]==h)return;if(count>=96)return;seen[count++]=h;
  wxl::ScriptMgr::Log(WXL_LOG_WARN,"fsr: M4 DIAG herbe #%u: vs=\"%s\" ps=\"%s\" mode %d wind-bit %s | why not M4: %s | grass scope %d owner %d blend %u depthWrite %d colorWrite %d topology %u viewport %gx%g indices %u",
@@ -103,6 +104,11 @@ namespace
             key.bones|=16u;
             if(!c.gpuScene){ // Claude B2: a scene group's copies are still: the zero marker (the camera's own motion)
             if(HD::Fsr::WindMotion::Global().CanDraw(c,dr.windDraw))key.bones|=64u;
+            // Claude HERBE1 (2026-12-07): blended grass with its wind motion: the G-buffer modules (they carry the velocity
+            // twins) on a pipeline that writes only attachment 6, the colour blended as before, the G-buffer record zeroed
+            // as before (Build.cpp). Nothing else of the image changes.
+            if((key.bones&64u)&&c.blend>1u&&!dr.windDraw&&IsGBufferPass(pass)&&!c.fixedFunction&&c.depthTest&&c.depthWrite&&c.colorWrite)
+                key.bones|=4u|8192u;
             if(HD::Fsr::Skin::Global().CanDraw(c,dr.windDraw!=nullptr))key.bones|=32u;
             if(HD::Fsr::Rigid::Prepare(c,dr.windDraw!=nullptr,dr.rigidReprojection,&dr.rigidCookie))key.bones|=8u;
             }
@@ -147,9 +153,13 @@ namespace
             HD::Fsr::Rigid::UnsafeFrame();key.bones&=~120u;failed=nullptr;
             dr.entry=Pipeline(key,pass,failed); // optional velocity may fail; preserve original colour draw
         }
-        if((key.bones&16u)&&(!std::strncmp(c.vs,"HdGrass",7)||!std::strncmp(c.vs,"DetailDoodad",12))) // DIAG herbe M4 (Claude 2026-10-31)
+        // Claude MT6 (2026-12-07): the two DIAG notes below hash their strings and walk up to 640 kept lines on EVERY draw
+        // of the motion pass (~1 us a draw, ~1.5 ms a frame at Goldshire with DLSS) to log each case once: analysis
+        // sessions only now (WXL_VK_STATS=1, the launcher's -Compteurs), like the other counters.
+        static const bool fsrDiag = [] { const char* e = std::getenv("WXL_VK_STATS"); return e && e[0] == '1'; }();
+        if(fsrDiag&&(key.bones&16u)&&(!std::strncmp(c.vs,"HdGrass",7)||!std::strncmp(c.vs,"DetailDoodad",12))) // DIAG herbe M4 (Claude 2026-10-31)
             FsrGrassNote(c,key.bones,dr.entry?int(dr.entry->velocityMode):-1);
-        if((key.bones&16u)&&c.depthWrite&&c.depthTest&&HD::Fsr::Rigid::DiagModelName()) // DIAG M3 (Claude 2026-10-31)
+        if(fsrDiag&&(key.bones&16u)&&c.depthWrite&&c.depthTest&&HD::Fsr::Rigid::DiagModelName()) // DIAG M3 (Claude 2026-10-31)
             FsrModelNote(c,key.bones,dr.entry?int(dr.entry->velocityMode):-1,HD::Fsr::Rigid::WhyNoRigid(c,dr.windDraw!=nullptr),HD::Fsr::Skin::Global().WhyNot(c,dr.windDraw!=nullptr));
 #endif
         if (!dr.entry && (key.bones & 2u))
@@ -173,7 +183,7 @@ namespace
                 wxl::ScriptMgr::Log(WXL_LOG_WARN, "vulkan: pipelines: a G-buffer variant could not be had (%s); such draws take "
                                     "the class's plain pipeline (logged once)", failed ? failed : "?");
             }
-            key.bones &= ~4u;
+            key.bones &= ~(4u | 8192u);   // Claude HERBE1: blended grass back to its plain pipeline too
             failed   = nullptr;
             dr.entry = Pipeline(key, pass, failed);
         }
@@ -837,19 +847,32 @@ namespace
         wxlvk::capture::Note(cd);
     }
 
-    /// The draw itself, and its counts.
-    void Issue(VkCommandBuffer cmd, const Cmd& c, const PipelineEntry* entry
 #ifdef WOWDECOMP_FSR
-        ,uint32_t rigidCookie,const HD::Fsr::Skin::DrawData&skinData,const HD::Fsr::WindMotion::DrawData&windData,bool fsrRigid
-#endif
-    )
+    /// The motion histories' part of a draw (Claude MT6: out of Issue, so the front can run it on the engine thread, in
+    /// the engine's order, while the back records the draw on the record thread). Record() runs it from Issue as before.
+    void IssueMotion(const Cmd& c, const PipelineEntry* entry, uint32_t rigidCookie, const HD::Fsr::Skin::DrawData& skinData,
+                     const HD::Fsr::WindMotion::DrawData& windData, bool fsrRigid)
     {
-#ifdef WOWDECOMP_FSR
         if(fsrRigid&&entry->motionPass&&c.depthWrite&&c.depthTest){
             // FIX Claude 2026-10-31: a blended or colourless depth writer with its zero marker is safe (Build.cpp).
             if(!entry->velocityMode)FsrUnsafeNote(!HD::Fsr::Rigid::WroteMotion()?"no marker variant, before any motion writer (safe)":c.colorWrite&&c.blend<=1?"no zero/velocity variant AFTER a motion writer (unsafe)":"blend or no colour, no zero variant, AFTER a motion writer (unsafe)",c,entry,entry->velocityMode,c.blend,c.colorWrite);
             HD::Fsr::Rigid::Issued(entry->velocityMode,rigidCookie);
         }
+        if(entry->velocityMode==3)HD::Fsr::Skin::Global().Commit(skinData);
+        if(entry->velocityMode==4)HD::Fsr::WindMotion::Global().Commit(windData);
+    }
+#endif
+
+    /// The draw itself, and its counts.
+    void Issue(VkCommandBuffer cmd, const Cmd& c, const PipelineEntry* entry
+#ifdef WOWDECOMP_FSR
+        ,uint32_t rigidCookie,const HD::Fsr::Skin::DrawData&skinData,const HD::Fsr::WindMotion::DrawData&windData,bool fsrRigid,
+        bool motionHere   // Claude MT6: false = the front has done IssueMotion
+#endif
+    )
+    {
+#ifdef WOWDECOMP_FSR
+        if(motionHere)IssueMotion(c,entry,rigidCookie,skinData,windData,fsrRigid);
 #endif
         const loader::Device& d = *s.dapi;
         State::Bound&         b = s.bound;
@@ -875,10 +898,6 @@ namespace
             d.CmdDraw(cmd, c.indexCount, c.instanceCount > 1u ? c.instanceCount : 1u, static_cast<uint32_t>(c.vertexOffset), 0);   // Claude INST1
         }
 
-#ifdef WOWDECOMP_FSR
-        if(entry->velocityMode==3)HD::Fsr::Skin::Global().Commit(skinData);
-        if(entry->velocityMode==4)HD::Fsr::WindMotion::Global().Commit(windData);
-#endif
         ++s.stats.drawn;
         if (entry->vconst == Cmd::kVertexRegsHigh) ++s.stats.class256;
         else                                        ++s.stats.class64;
@@ -968,7 +987,7 @@ namespace wxlvk::vk::pipelines
             mark(4);
             Issue(cmd, c, dr.entry
 #ifdef WOWDECOMP_FSR
-                ,dr.rigidCookie,dr.skinData,dr.windData,HD::Fsr::Rigid::Active()
+                ,dr.rigidCookie,dr.skinData,dr.windData,HD::Fsr::Rigid::Active(),true
 #endif
             );
             mark(5);
@@ -988,7 +1007,7 @@ namespace wxlvk::vk::pipelines
         Capture(c, dr, vbs, vbCount);
         Issue(cmd, c, dr.entry
 #ifdef WOWDECOMP_FSR
-                ,dr.rigidCookie,dr.skinData,dr.windData,HD::Fsr::Rigid::Active()
+                ,dr.rigidCookie,dr.skinData,dr.windData,HD::Fsr::Rigid::Active(),true
 #endif
             );
     }
@@ -1006,9 +1025,6 @@ namespace wxlvk::vk::pipelines
     FrontResult RecordFront(VkCommandBuffer cmd, VkRenderPass pass, uint32_t frameSlot, const Cmd& c, AsyncFront& a)
     {
         if (!s.ready || !cmd || pass == VK_NULL_HANDLE || frameSlot >= kFrameSlots || s.split) return FrontResult::NotEligible;
-#ifdef WOWDECOMP_FSR
-        if (HD::Fsr::Rigid::Active()) return FrontResult::NotEligible;   // FSR motion: its history is shared, kept on one thread
-#endif
         // MakeKey asks PaletteFits for a skinned 256-row draw: answered from the front's own bound of the cursor
         // (every queued bones draw counted as a full write), never from the cursor the record thread moves. When
         // the bound cannot prove the room, the draw is not eligible: after the drain, Record() asks the real cursor.
@@ -1033,6 +1049,22 @@ namespace wxlvk::vk::pipelines
         if (c.vertexRows && std::strncmp(c.vs, "MapObj", 6) == 0)
             wxlvk::native::render::wmogroups::DrawBound(c.vertexRows, a.wmoBound);
         a.onBack = wxlvk::native::present::OnBackBuffer();   // Claude CPU-B: the pass's side now, for the capture
+#ifdef WOWDECOMP_FSR
+        // Claude MT6 (2026-12-07): the motion writers run here, on the engine thread, in the engine's order: their
+        // histories (rigid, skin, wind) are never touched by the record thread. Before, FSR/DLSS motion kept EVERY draw
+        // off the record thread (+1.7 ms on the engine thread at Goldshire with DLSS). The back only binds the results.
+        // A back that fails after this (no texture, no slice, no set) leaves its pose committed: one frame's motion off
+        // for that draw, in a case where the draw itself is lost.
+        if (dr.entry->velocityMode == 3 || dr.entry->velocityMode == 4)
+        {
+            float misc[4];
+            MiscRow(c, misc);
+            if (dr.entry->velocityMode == 3) a.skinData = HD::Fsr::Skin::Global().Record(c, misc);
+            else a.windData = HD::Fsr::WindMotion::Global().Record(c, misc, dr.entry->bones, dr.windDraw);
+        }
+        std::memcpy(a.rigidReprojection, dr.rigidReprojection, sizeof a.rigidReprojection);
+        IssueMotion(c, dr.entry, dr.rigidCookie, a.skinData, a.windData, HD::Fsr::Rigid::Active());
+#endif
         return FrontResult::Queue;
     }
 
@@ -1047,8 +1079,10 @@ namespace wxlvk::vk::pipelines
         WriteSlice(dr);
         WritePalette(c, dr);
 #ifdef WOWDECOMP_FSR
-        if(dr.entry->velocityMode==3)dr.skinData=HD::Fsr::Skin::Global().Record(c,dr.misc);
-        if(dr.entry->velocityMode==4)dr.windData=HD::Fsr::WindMotion::Global().Record(c,dr.misc,dr.entry->bones,dr.windDraw);
+        // Claude MT6: made by the front (engine thread)
+        dr.skinData = a.skinData;
+        dr.windData = a.windData;
+        std::memcpy(dr.rigidReprojection, a.rigidReprojection, sizeof dr.rigidReprojection);
 #endif
         VkBuffer vbs[Cmd::kMaxStreams + 1] = {};
         uint32_t vbCount = 0;
@@ -1056,7 +1090,7 @@ namespace wxlvk::vk::pipelines
         Capture(c, dr, vbs, vbCount, a.wmoBound, a.onBack ? 1 : 0);
         Issue(cmd, c, dr.entry
 #ifdef WOWDECOMP_FSR
-                ,dr.rigidCookie,dr.skinData,dr.windData,false
+                ,dr.rigidCookie,dr.skinData,dr.windData,false,false
 #endif
             );
     }

@@ -17,6 +17,7 @@
 #include "Engine/Source/Gx/CGxDeviceVulkan/hd/lamp/HdLampHooks.h"
 #include "draw/Reader.hpp"
 #include "../../../hd/HdVulkanShadowBridge.h"
+#include "../../../hd/HdVulkanModelLights.h" // MODELES1: For Ever's model lighting row (p[13])
 
 #include "common/Simd.hpp"
 #include "device/Slots.hpp"
@@ -997,6 +998,10 @@ namespace wxlvk::draw
         wxlvk::simd::CopyRows(c.pixelConst, resolver.pixelRegs, Cmd::kPixelRegs);
         WriteFogRow(device, table, c);
         WriteMoverRow(c);
+        // MODELES1 (Claude 2026-12-07): the models' pixel modules (Combiners_*) read p[13] for For Ever's lighting; no
+        // Combiners module read it before, while the HD map object shader does (its specular): only these draws get it.
+        if (std::strncmp(c.ps, "Combiners", 9) == 0)
+            HD::VulkanModelLights::ForeverRow(c.pixelConst[13]);
         c.modelReach = g_hdM2DrawReach;   // Claude PERF2 (Model2/CM2SceneRender.cpp)
         c.modelBones = g_hdM2DrawBones;
         c.instanceCount = g_hdM2InstCount;   // Claude INST1

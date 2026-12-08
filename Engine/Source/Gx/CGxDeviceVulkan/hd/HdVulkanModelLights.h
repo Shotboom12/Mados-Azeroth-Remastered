@@ -23,4 +23,11 @@ void Init();
 void InspectAndFilter(::LocalLights& block,uint32_t selected); // immediately before the existing c17..c27 upload
 void Tick(); // immediately before the normal ScenePresent; throttled status, no rendering
 void Shutdown();
+// MODELES1 (Claude 2026-12-07): For Ever's lighting of the models, per pixel, in the models' G-buffer pixel modules
+// (outils-shaders/modeles-forever). The row p[13] of a Combiners_* draw (Reader.cpp; no Combiners module reads it,
+// the HD map object shader does, so only those draws get it): x = +-(1 + up.x + 4096 up.y) (the world's up in view
+// space, 12 bits each over -1..1, the sign of x = the sign of up.z), y = +-(1 + H.r + 4096 H.g) (+ = linear light, like
+// hdTerrainLinear), z = H.b + 4096 G.r, w = G.g + 4096 G.b (H, G = the world's horizon and ground ambient over its
+// sky ambient, 12 bits each over 0..4, our ground's ratios). All zero = off (hdModeleForever 0): the modules as before.
+void ForeverRow(float row[4]);
 }

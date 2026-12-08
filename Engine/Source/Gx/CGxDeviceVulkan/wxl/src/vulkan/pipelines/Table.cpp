@@ -169,7 +169,7 @@ namespace wxlvk::vk::pipelines
         // The sampler of RecordInputs.cpp Textures(), for a world draw.
         uint32_t key = texFlags & kSamplerKeyMask;
         if ((key & 0x7u) != 5u) key &= ~0x3E00u;
-        if (s.worldFilter && image.levels > 1 && (key & 0x7u) >= 3u) key |= kSamplerWorldBit;
+        if (s.worldFilter && image.levels > 1 && (key & 0x7u) >= 3u) key |= kSamplerWorldBit | s.worldBiasKey;   // Claude DLSSC1: + the bias level
         if (image.id >= t.byId.size()) t.byId.resize(image.id + 1024u);
         Entry& e = t.byId[image.id];
         if (e.place && e.key == key)

@@ -29,6 +29,21 @@ namespace HD {
     // c53..c59 (28 floats) for one grass chunk. chunkOffset = the chunk's translation in the grass world matrix
     // (CWorldScene::RenderDetailDoodads: chunk->m_topLeftCoords - CWorldScene::s_activeWorldView).
     void GrassWindConstants(float chunkOffsetX, float chunkOffsetY, float chunkOffsetZ, float* out);
+
+    // Claude HERBE2 (2026-12-07): the frame-wide part of c53..c59 and the render origin, as GrassWindConstants uses
+    // them now. The grass motion vectors (hd/fsr/HdFsrWind.cpp) take this frame's and the previous frame's and give
+    // the GPU only their difference: previous constants = current constants + that difference, for every chunk.
+    struct GrassWindMotionState {
+        double phase1 = 0.0, phase2 = 0.0;          // the waves' phases before k . chunk corner
+        float dir1[2] = {}, dir2[2] = {};           // c56.zw, c57.zw
+        float amp1[2] = {}, amp2[2] = {};           // c56.xy, c57.xy
+        float push = 0.0f, on = 0.0f, radius = 0.0f;// c54.w, c59.w, c55.y
+        bool havePlayer = false;
+        double player[3] = {};                      // the player (c54.xyz = player - chunk corner)
+        double view[3] = {};                        // CWorldScene::s_activeWorldView (chunk translation = corner - view)
+    };
+    // False until GrassWindPrepare has run once.
+    bool GrassWindMotion(GrassWindMotionState* out);
 }
 
 #endif

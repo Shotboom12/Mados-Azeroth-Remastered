@@ -52,6 +52,9 @@ struct CShadowCacheQueryData {
     /* 09C4 */ C44Matrix m_matrices[3];
     /* 0A84 */ int32_t m_lastBand;
     /* 0A88 */ int32_t m_useFrustum;
+    // Claude CSM1: where the caster fade distance is measured from (the player, snapped as the bands were). Same as
+    // m_pos without the cascades; with them the map centre follows the view, the fade origin stays on the player.
+    C3Vector m_fadePos[3];
 
     CShadowCacheQueryData();
 };
@@ -92,8 +95,16 @@ class CShadowCache {
     static C3Vector BandSunDirection(int32_t band);
     // HD: hdShadowTexelSnap, band centres aligned to the shadow map's texel grid in light space.
     static void ConfigureTexelSnap(bool enabled);
+    static void ConfigureBand1Fine(bool enabled); // Claude FIN160: hdOmbre160Fine, the 160 yd map at twice the size
     static void ConfigureFarEvery(int32_t every); // Claude 2026-11-04 lot S3: hdShadowFarEvery
     static void ConfigureFarCheck(int32_t mode);
+    // Claude CSM1 (hdSunCsm, For Ever mode): the 20 yd map and the 3 bands become 4 cascades fitted to the view, as For
+    // Ever's (its shadowmask: 4 cascades by view depth). cam/fwd: the camera, tanDiag: tan of the half diagonal of the
+    // view, first/far: the first and last split (yards). Off: the maps around the player as before.
+    // fine (hdSunCsm4k, Claude CSM2048): cascades 3 and 4 at twice the size (before); false = all 2048, as For Ever.
+    static void ConfigureCsm(bool on, const C3Vector& cam, const C3Vector& fwd, float tanDiag, float first, float farZ, bool fine);
+    // The 4 split depths when the cascades drew this frame's maps (true), zeros otherwise.
+    static bool CsmSplits(float splits[4]);
     static bool IsSplitCheckFrame();
     static bool IsDrawingSplitReference();
     // Claude voie B: the query running is the sun bands' (GatherBands, no static layers), and RenderBands is drawing them.

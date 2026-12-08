@@ -89,6 +89,68 @@ void main(){ivec2 p=ivec2(gl_GlobalInvocationID.xy);if(any(greaterThanEqual(p,im
     // HD: do not count a clamped child twice. Partial mip cells retain their true base-pixel area.
     int block=1<<level;vec4 area=vec4(Coverage(q,block),Coverage(q+ivec2(1,0),block),Coverage(q+ivec2(0,1),block),Coverage(q+ivec2(1,1),block));
     imageStore(Output,p,vec4(XeDepthFilter(z,c.params.x,area)));}
+#elif AO_PASS == 2 && defined(AO_SSAO)
+// Claude SSAO1, 29 nov 2026 (hdAOSsao 1) : l'occlusion de For Ever, ASSAO d'Intel (MIT), qualite 2, recopiee de son shader
+// assao_generateq2 (desassemble) : 12 paires de lectures (motif g_samplePatternMain, poids et log2 de leur longueur), la rotation
+// et l'echelle de chaque pixel (4 passes entrelacees x 5 sous-passes, comme son code CPU), la reduction du halo, les bords par la
+// profondeur et par les normales, le fondu de bord, puis force, plafond, fondu de distance et puissance. Ici sans desentrelacer :
+// chaque pixel de travail prend la rotation de sa passe (parite) et de sa sous-passe, et lit ses voisins a 2 pixels (le pixel voisin
+// de sa propre image desentrelacee), donc les memes points que For Ever. Reglages : hdAORadius (rayon), push params.z = puissance,
+// params.w = force, blur.y = seuil d'horizon, blur.z = plafond, blur.w = detail (voisins), fondu 50 -> 300 m comme ASSAO.
+const vec4 kPattern[12]=vec4[12](
+ vec4( 0.784881, 0.566617,1.50,-0.126083),vec4( 0.260222,-0.295752,1.50,-1.064030),vec4( 0.104594, 0.083725,1.11,-2.730563),
+ vec4(-0.682868, 0.049630,1.09,-0.498827),vec4(-0.135702,-0.641902,1.25,-0.532765),vec4(-0.261938,-0.082051,0.67,-1.783245),
+ vec4(-0.611775, 0.666642,0.71,-0.044234),vec4( 0.436756, 0.251190,0.61,-1.167283),vec4( 0.078844, 0.866187,0.64,-0.459002),
+ vec4(-0.127909,-0.298690,0.60,-1.729424),vec4(-0.040311, 0.024136,0.60,-4.792042),vec4( 0.162012,-0.528514,0.79,-1.067055));
+float SsaoObscurance(vec3 n,vec3 d,float falloffSq){float l2=dot(d,d);if(l2<1e-12)return 0.0;
+    return max(0.0,dot(n,d)*inversesqrt(l2)-c.blur.y)*max(0.0,l2*falloffSq+1.0);}
+void main(){
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);if(any(greaterThanEqual(p,WorkSize())))return;
+    float z=LoadZ(0,p);if(z>=250){imageStore(Output,p,vec4(1.0/1.5,0,0,0));return;}
+    // Bords (ASSAO CalculateEdges) entre pixels de travail voisins, pour le flou qui suit (le meme que celui du GTAO).
+    float zl=LoadZ(0,p+ivec2(-1,0)),zr=LoadZ(0,p+ivec2(1,0)),zt=LoadZ(0,p+ivec2(0,-1)),zb=LoadZ(0,p+ivec2(0,1));
+    vec4 e=vec4(zl,zr,zt,zb)-z;e=min(abs(e),abs(e+e.yxwz));vec4 edges=sat(1.3-e/(z*.04));
+    ivec2 fp=FullPixel(p);vec2 uv=FullUV(fp);vec3 center=Position(uv,z),normal=SurfaceNormal(fp,center);
+    // Bords par les normales (ASSAO : saturate(dot(n, n voisin) + 0.5)).
+    vec4 ne=vec4(1);
+    {ivec2 o[4]=ivec2[4](ivec2(-1,0),ivec2(1,0),ivec2(0,-1),ivec2(0,1));float zz[4]=float[4](zl,zr,zt,zb);
+     for(int i=0;i<4;++i){if(zz[i]>=250)continue;ivec2 q=FullPixel(clamp(p+o[i],ivec2(0),WorkSize()-1));ne[i]=sat(dot(normal,SurfaceNormal(q,Position(FullUV(q),zz[i])))+.5);}}
+    vec4 edgesN=edges*ne;
+    // Rayon (ASSAO CalculateRadiusParameters) : un pixel desentrelace = 2 pixels de travail.
+    float pixelSize=abs(c.view.x*c.rect.z*c.full.x)*(c.flags.w!=0u?2.0:1.0)*z*2.0;
+    float radius=c.params.x,tanHalfFovY=abs(c.view.y)*.5;
+    float nearLimitRec=1.0/(radius*1.2/max(tanHalfFovY,1e-4));
+    float effectRadius=radius*(sat(length(center)*nearLimitRec)*.8+.2);
+    float lookup=.85*effectRadius/max(pixelSize,1e-8),falloffSq=-1.0/(effectRadius*effectRadius);
+    center*=.9992; // ASSAO DepthPrecisionOffsetMod (profondeur flottante)
+    // Rotation et echelle de la passe (parite) et de la sous-passe, comme le code CPU d'ASSAO (spmap 0 1 4 3 2).
+    int pass=(p.x&1)+2*(p.y&1);ivec2 dp=p>>1;int sub=(dp.y*2+dp.x)%5;const int spmap[5]=int[5](0,1,4,3,2);int b=spmap[sub];
+    float angle=(float(pass)+float(b)/5.0)*XE_PI*.5;
+    if(c.blur.x>0)angle+=fract(c.blur.x*.6180339887)*XE_PI*.5; // hdAOTemporal : un autre angle chaque image (accumule par le temporel)
+    float scale=1.0+(float(pass)-1.5+(float(b)-2.0)/5.0)*.07;
+    vec4 rs=vec4(cos(angle),-sin(angle),-sin(angle),-cos(angle))*scale*lookup;
+    float mipOffset=log2(max(lookup,1e-8))-4.3;
+    float sum=0,weightSum=0;
+    // Detail (ASSAO DetailShadowStrength) : les 4 voisins de l'image desentrelacee (2 pixels de travail).
+    if(c.blur.w>0){vec3 dirZ=vec3(center.xy/center.z,1);float px2=pixelSize;vec4 add;
+        add.x=SsaoObscurance(normal,vec3(-px2,0,0)+dirZ*(LoadZ(0,p+ivec2(-2,0))-center.z),falloffSq*4);
+        add.y=SsaoObscurance(normal,vec3( px2,0,0)+dirZ*(LoadZ(0,p+ivec2( 2,0))-center.z),falloffSq*4);
+        add.z=SsaoObscurance(normal,vec3(0,-px2,0)+dirZ*(LoadZ(0,p+ivec2(0,-2))-center.z),falloffSq*4);
+        add.w=SsaoObscurance(normal,vec3(0, px2,0)+dirZ*(LoadZ(0,p+ivec2(0, 2))-center.z),falloffSq*4);
+        sum+=c.blur.w*dot(add,edges);}
+    float negRec=-1.0/radius;
+    for(int i=0;i<12;++i){vec2 off=round(vec2(dot(rs.xy,kPattern[i].xy),dot(rs.zw,kPattern[i].xy)));
+        float mip=floor(kPattern[i].w+mipOffset+.5);int level=mip<=0.0?0:int(min(mip+1.0,4.0));
+        for(int side=0;side<2;++side){vec3 hit=SamplePosition(p+ivec2(off)*2*(side==0?1:-1),level),d=hit-center;
+            float w=sat(max(0.0,-d.z)*negRec+2.0)*.6+.4; // ASSAO reduction du halo (0.6)
+            w*=kPattern[i].z;sum+=SsaoObscurance(normal,d,falloffSq)*w;weightSum+=w;}}
+    float obscurance=sum/max(weightSum,1e-4);
+    float fade=sat(z*(-1.0/250.0)+(50.0/250.0+1.0));
+    float edgeFade=max(0.0,(1.0-edgesN.x-edgesN.y)*.35)+max(0.0,(1.0-edgesN.z-edgesN.w)*.35);fade*=1.0-edgeFade;
+    obscurance=min(obscurance*c.params.w,c.blur.z);
+    float occlusion=pow(sat(1.0-obscurance*fade),c.params.z);
+    imageStore(Output,p,vec4(sat(occlusion/1.5),XePackEdges(edgesN),0,1));
+}
 #elif AO_PASS == 2
 void main(){
     ivec2 p=ivec2(gl_GlobalInvocationID.xy);if(any(greaterThanEqual(p,WorkSize())))return;

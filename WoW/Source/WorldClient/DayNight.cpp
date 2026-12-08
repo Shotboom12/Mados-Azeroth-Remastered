@@ -1,6 +1,7 @@
 #include "WoW/Source/WorldClient/HD/HdDayNightMath.h"
 #include "WoW/Source/WorldClient/DayNight__DNInfo.h"
 #include <cmath>
+#include <algorithm> // Claude PLUIE3: std::clamp
 #include <new>
 #include <typeinfo>
 #include <cstdio>
@@ -38,6 +39,7 @@
 #include "WoW/Source/WorldClient/HD/HdArLight.h" // AR1: the world light tables, ours
 #include "WoW/Source/WorldClient/HD/HdWorldLightingFrame.h"
 #include "WoW/Source/WorldClient/HD/HdTime.h" // HD: hdTime cvar
+namespace HD::VulkanFog { float SunGlareFade(); } // SOLEIL1 (Claude 2026-11-29): 1 in Ma version
 #include "Engine/Source/Model2/HdExtraLamps.h"
 
 // STATIC: 0x00AF4C20
@@ -407,6 +409,7 @@ void DayNight::DNInfo::ClearZoneLights() {
     }
 
     this->m_nearLightCount = 0;
+    HD::ForeverZonesSet(nullptr, nullptr, 0); // ZONESH: no zone this frame until FindAndAddZoneLight
 }
 
 // VERIFY: 8e2d6417 manual
@@ -1015,6 +1018,15 @@ DayNight::CurrentLight::CurrentLight() {
     this->m_oceanDeepAlpha = 0.0f;
 }
 
+// Claude PLUIE3: height of the sun in the sky (0 = at or under the horizon, 1 = straight up), for the storm light target:
+// a low sun lights few surfaces, so it counts less in the clear light the rain has to keep (measured at Goldshire).
+static float PluieSunHeight() {
+    const auto& c = DayNight::g_dnInfo.m_cameraPos;
+    const auto& s = DayNight::g_planets.m_sun.m_position;
+    const float x = s.x - c.x, y = s.y - c.y, z = s.z - c.z, l = std::sqrt(x * x + y * y + z * z);
+    return l > 1e-4f ? std::clamp(z / l, 0.0f, 1.0f) : 0.0f;
+}
+
 // VERIFY: bc27af6c manual
 // OFFSET: 0x007EE510
 void DayNight::BlendAreaLightColors(CurrentLight* dst, const LightRec* light, int32_t underwater) {
@@ -1029,6 +1041,7 @@ void DayNight::BlendAreaLightColors(CurrentLight* dst, const LightRec* light, in
         time = HD::DayNightBandTime(progression, CMath::fint_(progression - 0.5f));
         params = DayNight::GetLightParams(light, (underwater != 0) + 2);
         DayNight::CalcColors(time, &storm, params);
+        HD::StormRecord(dst, &storm, {dst->m_diffuse, dst->m_ambient, dst->m_skyColors, dst->m_sunCloudColors}, {storm.m_diffuse, storm.m_ambient, storm.m_skyColors, storm.m_sunCloudColors}); // Claude PLUIE3
         DayNight::BlendColors(dst, &storm, DayNight::g_dnInfo.m_stormBlend);
     }
 }
@@ -1050,6 +1063,7 @@ void DayNight::BlendAreaLight(CurrentLight* dst, const LightRec* light, int32_t 
         weight = fade >= 0.0f ? fade : 0.0f;
     }
 
+    HD::StormMixBlend(maxFade <= weight ? maxFade : weight); // Claude PLUIE3: same weight as the light itself
     DayNight::BlendOutputs(dst, &blend, maxFade <= weight ? maxFade : weight);
 }
 
@@ -1072,6 +1086,7 @@ void DayNight::BlendZoneLight(CurrentLight* dst, const LightRec* light, int32_t 
         }
     }
 
+    HD::StormMixBlend(maxFade <= weight ? maxFade : weight); // Claude PLUIE3: same weight as the light itself
     DayNight::BlendOutputs(dst, &blend, maxFade <= weight ? maxFade : weight);
 }
 
@@ -1079,7 +1094,24 @@ void DayNight::BlendZoneLight(CurrentLight* dst, const LightRec* light, int32_t 
 // OFFSET: 0x007EE750
 void DayNight::SetLightColors() {
     DNInfo& info = DayNight::g_dnInfo;
-    const CurrentLight& bands = info.m_bands;
+    // Claude RENDU4 (2026-11-28) / OMBRE1 (2026-11-30): For Ever exact only (hdRendu 1), the ambient colour (the light
+    // in the shadows) is scaled at its source, so the ground, the models and the buildings all get it.
+    // hdRenduFeOmbre = percent, set per zone by the Waystone HD "/ombre" menu (it glides between zones):
+    // 0 = Ma version's shadows, +50 = ambient x 0.5 (darker), -50 = ambient x 1.5 (lighter).
+    static CVar* s_feShadow = nullptr;
+    if (!s_feShadow) {
+        s_feShadow = CVar::Register("hdRenduFeOmbre", "HD OMBRE1: For Ever exact only, shadow darkening of the current zone in percent (0 = Ma version, +50 = darker, -50 = lighter), set by /ombre", 0, "0", nullptr, CATEGORY_GRAPHICS, false, nullptr, false);
+    }
+    const CVar* rendu = CVar::LookupRegistered("hdRendu");
+    CurrentLight scaled = info.m_bands;
+    if (rendu && rendu->m_intValue == 1 && s_feShadow && s_feShadow->m_floatValue != 0.0f) {
+        float pct = s_feShadow->m_floatValue < -100.0f ? -100.0f : (s_feShadow->m_floatValue > 100.0f ? 100.0f : s_feShadow->m_floatValue);
+        float k = 1.0f - pct / 100.0f;
+        scaled.m_ambient.r = static_cast<uint8_t>(std::min(255.0f, scaled.m_ambient.r * k + 0.5f));
+        scaled.m_ambient.g = static_cast<uint8_t>(std::min(255.0f, scaled.m_ambient.g * k + 0.5f));
+        scaled.m_ambient.b = static_cast<uint8_t>(std::min(255.0f, scaled.m_ambient.b * k + 0.5f));
+    }
+    const CurrentLight& bands = scaled;
 
     info.m_light1.m_diffuse = bands.m_diffuse;
 
@@ -2113,12 +2145,31 @@ void DayNight::DoAreaLights(CurrentLight* light, int32_t underwater) {
 // Mulgore 1333): a short one is a white wall that follows the camera. Only the end is raised (never past the far clip);
 // the zone's fog colour, its start ratio and the bands Lumenveil reads (m_bands) are unchanged. 0 = original 3.3.5.
 static CVar* s_hdFogEndMin = nullptr;
+// Claude RENDU2 (2026-11-28): For Ever exact (hdRendu 1) has no 3.3.5 outdoor fog at all: For Ever draws its world
+// fog with its own volume fog and its classic LightData fog (both in HdVulkanFog, RENDU1). The 3.3.5 fog closed the
+// view at the zone's short distance in the zone's fog colour (Deathknell 14:41: a purple wall, For Ever colour 2C222E).
+static bool RenduForEverExact() {
+    const CVar* rendu = CVar::LookupRegistered("hdRendu");
+    return rendu && rendu->m_intValue == 1;
+}
 static float HdFogEndFloor(float end, float farClip) {
     if (!s_hdFogEndMin) {
         s_hdFogEndMin = CVar::Register("hdFogEndMin", "HD (Claude LV8): outdoor fog of Eastern Kingdoms and Kalimdor never closes before this many yards (view distance), capped by the far clip; 0 = original zone distances", 1, "1000", nullptr, CATEGORY_GRAPHICS, false, nullptr, false);
     }
+    if (RenduForEverExact()) {
+        return farClip; // RENDU2: no 3.3.5 fog wall, on every map
+    }
     if (!s_hdFogEndMin || (DayNight::s_mapId != 0 && DayNight::s_mapId != 1)) {
         return end;
+    }
+    // HD FOG2 (Claude 2026-11-28): For Ever fog mode (hdFog 1 and hdLvFog 0) keeps For Ever's zone distances;
+    // the raised end only belongs to the Lumenveil modes.
+    {
+        const CVar* fe = CVar::LookupRegistered("hdFog");
+        const CVar* lv = CVar::LookupRegistered("hdLvFog");
+        if (fe && fe->m_intValue != 0 && (!lv || lv->m_intValue == 0)) {
+            return end;
+        }
     }
     float floorEnd = s_hdFogEndMin->m_floatValue;
     if (!(floorEnd > 0.0f) || !std::isfinite(floorEnd)) {
@@ -2155,6 +2206,9 @@ void DayNight::UpdateFog() {
         info.m_fog.m_end = end;
         info.m_fog.m_color = info.m_bands.m_skyColors[5];
         info.m_fog.m_start = end * info.m_bands.m_fogStartMul;
+        if (RenduForEverExact()) {
+            info.m_fog.m_start = end * 0.9999f; // RENDU2: the fog only begins at the far clip, so it covers nothing
+        }
         info.m_fog.m_density = info.m_bands.m_fogRate;
     }
 
@@ -2657,10 +2711,16 @@ void DayNight::SetColors() {
                 time = HD::DayNightBandTime(progression, CMath::fint_(progression - 0.5f));
                 params = DayNight::GetLightParams(DayNight::g_areaLights.m_data[0], (liquidStatus != 0) + 2);
                 DayNight::CalcColors(time, &storm, params);
+                HD::StormRecord(&light, &storm, {light.m_diffuse, light.m_ambient, light.m_skyColors, light.m_sunCloudColors}, {storm.m_diffuse, storm.m_ambient, storm.m_skyColors, storm.m_sunCloudColors}); // Claude PLUIE3
+                HD::StormMixStart(); // Claude PLUIE3
                 DayNight::BlendColors(&light, &storm, info.m_stormBlend);
             }
 
             DayNight::DoAreaLights(&light, liquidStatus);
+            if (info.m_stormBlend > 0.0f) {
+                // Claude PLUIE3: the rain floor works on the final mixed light of the place (see HD::StormAmbientFloor)
+                HD::StormAmbientFloor(&light, {light.m_diffuse, light.m_ambient, light.m_skyColors, light.m_sunCloudColors}, info.m_stormBlend, PluieSunHeight());
+            }
 
             const LightParamsRec* override;
 
@@ -2986,6 +3046,9 @@ void DayNight::DNGlare::Update(float deltaSec) {
 
     if (this->m_fadeTarget != 0.0f) {
         this->m_fadeTarget = this->GetOcclusionFade() * this->m_fadeTarget;
+        // SOLEIL1 (Claude 2026-11-29): For Ever exact only (1 in Ma version): the fog in front of the sun cuts the
+        // glare, like For Ever's glare shader (alpha x a screen value read at the sun).
+        this->m_fadeTarget = HD::VulkanFog::SunGlareFade() * this->m_fadeTarget;
     }
 
     if (this->m_fade < this->m_fadeTarget) {

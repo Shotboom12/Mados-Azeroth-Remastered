@@ -300,6 +300,24 @@ namespace wxlvk::settings
         return wanted;
     }
 
+    /**
+     * Claude DLSSC1 (2026-12-07): WXL_VK_MIP_BIAS was set by hand (a number or an off word). Then it is the
+     * bias of every frame; otherwise the engine sets its own each frame (pipelines::SetWorldMipBias: the
+     * upscaler's own formula while DLSS or FSR upscales, MipBiasWanted's default when the image is native).
+     */
+    inline bool MipBiasExplicit()
+    {
+        static const bool given = [] () -> bool {
+            char value[32] = {};
+            if (!detail::Raw(kMipBiasKey, value, sizeof value)) return false;
+            if (detail::OffWord(value)) return true;
+            char* end = nullptr;
+            std::strtod(value, &end);
+            return end != value;
+        }();
+        return given;
+    }
+
     // --- WXL_VK_CAPS -----------------------------------------------------------------------------
 
     /// The device's optional capabilities (src/vulkan/context/Caps.cpp): an instance and a device

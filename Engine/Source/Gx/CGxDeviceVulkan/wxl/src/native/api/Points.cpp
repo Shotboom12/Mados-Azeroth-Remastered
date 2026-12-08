@@ -271,6 +271,10 @@ namespace wxlvk::native::render::detail
         // only: no pass of a consumer is fired here (the depth history and the capture belong to AfterOpaqueWorld).
         wxlvk::stages::chain::Run(wxlvk::stages::Point::AfterLiquids);
         if (kept)
-            if (VkCommandBuffer cmd = present::Outside("hors-passe Points:254")) present::RestoreSceneDepth(cmd);
+            if (VkCommandBuffer cmd = present::Outside("hors-passe Points:254"))
+            {
+                present::KeepWaterDepth(cmd);   // Claude EAUPROF1: the fog's stop at the water (hd/HdVulkanFog.cpp)
+                present::RestoreSceneDepth(cmd);
+            }
     }
 }

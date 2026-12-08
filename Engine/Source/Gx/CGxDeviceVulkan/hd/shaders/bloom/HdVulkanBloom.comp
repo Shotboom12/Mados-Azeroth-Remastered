@@ -15,6 +15,11 @@ vec3 T0(vec2 uv){return textureLod(tex0,uv,0).rgb;}
 vec3 Box4(vec2 uv,vec2 texel) {
     return (T0(uv+texel*vec2(-1,-1))+T0(uv+texel*vec2(1,-1))+T0(uv+texel*vec2(-1,1))+T0(uv+texel*vec2(1,1)))*.25;
 }
+// TRAME1 (Claude 2026-12-06): the frame is 8 bits a channel, so a soft gradient (the sun's glow in the fog) came out
+// in steps that the bloom and the grading made into rings. A triangular noise of +-1 step, fixed per pixel
+// (interleaved gradient noise), before the 8-bit store melts the steps; the mean colour is unchanged.
+float TrameIgn(vec2 p) {return fract(52.9829189*fract(dot(p,vec2(.06711056,.00583715))));}
+vec3 Trame(vec3 c, ivec2 p) {return c+(TrameIgn(vec2(p))+TrameIgn(vec2(p)+vec2(47.,17.))-1.)/255.;}
 void main() {
     ivec2 pixel=ivec2(gl_GlobalInvocationID.xy),size=imageSize(dst);
     if(any(greaterThanEqual(pixel,size)))return;
@@ -52,7 +57,7 @@ void main() {
         if(length((uv-pc.b.xy)*vec2(pc.b.z,1))<.012)color=vec3(1,0,0);
         color=clamp(color,0.0,1.0);
     }else{
-        vec3 light=clamp(halo+rays,0.0,1.0);color=light+scene*(vec3(1)-light);
+        vec3 light=clamp(halo+rays,0.0,1.0);color=clamp(Trame(light+scene*(vec3(1)-light),pixel),0.0,1.0);
     }
     imageStore(dst,pixel,vec4(pc.flags.y!=0u?color.bgr:color,original.a));return;
 #endif

@@ -382,10 +382,11 @@ NVSDK_NGX_PerfQuality_Value Quality(uint32_t q) {
     case 0: return NVSDK_NGX_PerfQuality_Value_DLAA;
     case 2: return NVSDK_NGX_PerfQuality_Value_Balanced;
     case 3: return NVSDK_NGX_PerfQuality_Value_MaxPerf;
+    case 4: return NVSDK_NGX_PerfQuality_Value_UltraPerformance;   // Claude DLSSC1
     default: return NVSDK_NGX_PerfQuality_Value_MaxQuality;
     }
 }
-const char* QualityName(uint32_t q) { return q == 0 ? "DLAA" : q == 2 ? "Equilibre" : q == 3 ? "Performance" : "Qualite"; }
+const char* QualityName(uint32_t q) { return q == 0 ? "DLAA" : q == 2 ? "Equilibre" : q == 3 ? "Performance" : q == 4 ? "Ultra Performance" : "Qualite"; }
 }
 
 // --- the Vulkan extensions (before the instance / the device exist) -------------------------------------------
@@ -493,10 +494,17 @@ int Evaluate(const Frame& f) {
         if (s.feature) { WaitIdle(); ReleaseFeature(); }
         s.fRenderW = f.color.width; s.fRenderH = f.color.height; s.fDisplayW = f.output.width; s.fDisplayH = f.output.height;
         s.fQuality = f.quality; s.fPreset = preset;
-        for (const char* key : {NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,
-                                NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
-                                NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality})
-            NVSDK_NGX_Parameter_SetUI(s.params, key, preset);
+        // Claude DLSSC1 (2026-12-07): hdDLSSPreset 0 = each mode its own transformer model, named rather than left to the
+        // DLL's default (310.9.16 picks the same; a later DLL could change it): K for DLAA, Quality, Balanced (NVIDIA:
+        // "best image quality"), M for Performance, L for Ultra Performance. A non-zero hdDLSSPreset forces one for all.
+        const struct { const char* key; uint32_t preset; } hints[] = {
+            {NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, NVSDK_NGX_DLSS_Hint_Render_Preset_K},
+            {NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, NVSDK_NGX_DLSS_Hint_Render_Preset_K},
+            {NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, NVSDK_NGX_DLSS_Hint_Render_Preset_K},
+            {NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, NVSDK_NGX_DLSS_Hint_Render_Preset_M},
+            {NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, NVSDK_NGX_DLSS_Hint_Render_Preset_L},
+            {NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality, NVSDK_NGX_DLSS_Hint_Render_Preset_K}};
+        for (const auto& hint : hints) NVSDK_NGX_Parameter_SetUI(s.params, hint.key, preset ? preset : hint.preset);
         NVSDK_NGX_DLSS_Create_Params c{};
         c.Feature.InWidth = f.color.width;
         c.Feature.InHeight = f.color.height;
@@ -519,8 +527,10 @@ int Evaluate(const Frame& f) {
         s.featureFailed = false;
         wxl::ScriptMgr::Log(WXL_LOG_INFO, "dlss: feature %ux%u -> %ux%u created (%s, preset %u%s)", f.color.width, f.color.height,
                             f.output.width, f.output.height, QualityName(f.quality), preset, preset ? "" : " = NVIDIA default");
-        char presetName[16] = "par defaut";
-        if (preset) std::snprintf(presetName, sizeof presetName, "%c", char('A' + preset - 1));
+        // Claude DLSSC1: the preset this mode really asks for (hdDLSSPreset 0 = the mode's own, above).
+        const uint32_t used = preset ? preset : f.quality == 3 ? 13u : f.quality == 4 ? 12u : 11u;
+        char presetName[16] = "";
+        std::snprintf(presetName, sizeof presetName, "%c", char('A' + used - 1));
         char text[200];
         std::snprintf(text, sizeof text, "DLSS actif: %s, %ux%u -> %ux%u, preset %s", QualityName(f.quality), f.color.width,
                       f.color.height, f.output.width, f.output.height, presetName);
@@ -543,11 +553,17 @@ int Evaluate(const Frame& f) {
                                     0, nullptr, 1, &discard);
     }
     NVSDK_NGX_Resource_VK color = R(f.color, false), depth = R(f.depth, false), motion = R(f.motion, false), output = R(target, true);
+    // Claude DLSSC1 (2026-12-07): the transparency mask, only when it matches the render size.
+    const bool hasBias = f.bias.view != VK_NULL_HANDLE && f.bias.width == f.color.width && f.bias.height == f.color.height;
+    NVSDK_NGX_Resource_VK bias{};
+    if (hasBias) bias = R(f.bias, false);
     NVSDK_NGX_VK_DLSS_Eval_Params e{};
     e.Feature.pInColor = &color;
     e.Feature.pInOutput = &output;
     e.pInDepth = &depth;
     e.pInMotionVectors = &motion;
+    e.pInBiasCurrentColorMask = hasBias ? &bias : nullptr;   // Claude DLSSC1
+    e.InBiasCurrentColorSubrectBase = {0, 0};
     const float sign = Settings::JitterFlip() ? -1.0f : 1.0f;
     e.InJitterOffsetX = sign * f.jitterX;
     e.InJitterOffsetY = sign * f.jitterY;

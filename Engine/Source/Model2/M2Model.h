@@ -328,7 +328,10 @@ class CM2Model {
     // Claude B4: `bones` (not null) = the animated form: several bones, the full Animate's bones (HdGpuAnimRecord), each
     // batch's bone count in `bones`.
     bool HdGpuFixedBatches(uint16_t* batches, uint8_t* textured, CTexture** textures, uint16_t* influences, uint32_t max,
-                           uint32_t& count, uint16_t* bones = nullptr) const;
+                           uint32_t& count, uint16_t* bones = nullptr, uint16_t* rigidBones = nullptr) const;
+    // Claude RIGIDE1: `rigidBones` (fixed form only): each batch's bone count. A section may use several bones when all
+    // of them are rigid with bone 0 (no 0x280/0x78, parent -1 or a rigid parent without flags 7): AnimateMT copies
+    // their parent's matrix, so each is world * view, as bone 0.
     // Claude B4: this model's bones for the GPU (GpuFixedCull.comp, ANIM): those the batches use and their parents, with
     // their keys. `relocs`: the places of `rec` holding an offset into `rec`. `slots`: bone -> its place in the record.
     // false: the CPU keeps it (a bone or a track of a kind the GPU does not do exactly).

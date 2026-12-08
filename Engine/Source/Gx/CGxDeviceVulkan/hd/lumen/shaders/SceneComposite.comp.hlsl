@@ -196,7 +196,6 @@ float InterleavedGradientNoise(float2 pixel)
     return frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715))));
 }
 
-[[vk::binding(4,0)]] Texture2D<float4> Scene;
 [[vk::binding(5,0)]] Texture2D<float4> Depth;
 [[vk::binding(6,0)]] Texture2D<float4> Lamps;
 [[vk::binding(7,0)]] Texture2D<float4> Albedo;
@@ -228,8 +227,11 @@ float4 LowRes(float2 local,float viewZ,out float3 halo){
 }
 [numthreads(8,8,1)]void CSMain(uint3 id:SV_DispatchThreadID){
  uint w,h;LvOutput.GetDimensions(w,h);if(id.x>=w||id.y>=h)return;
- float4 original=Scene.Load(int3(id.xy,0));float2 local=float2(id.xy)-ViewportOrigin();
- if(any(local<0)||any(local>=ViewportSize())){LvOutput[id.xy]=original;return;}
+ // Claude COMPO1 (2026-12-07): the frame is read in place (no copy) and a pixel nothing changes is not written back
+ // (Rgba8 -> float -> Rgba8 is exact, so the skipped store is the same byte).
+ float2 local=float2(id.xy)-ViewportOrigin();
+ if(any(local<0)||any(local>=ViewportSize()))return;
+ float4 original=LvOutput[id.xy];bool changed=false;
  float raw=Depth.Load(int3(id.xy,0)).r;float z=LinearDepth(raw);float3 before=ToRGB(original.rgb),result=before;
  if(LvConstants[9].x>0&&!BeyondFarClip(raw)){
  float4 material=Albedo.Load(int3(id.xy,0)),normal=Normal.Load(int3(id.xy,0));float tag=abs(normal.w);
@@ -239,28 +241,28 @@ float4 LowRes(float2 local,float viewZ,out float3 halo){
  // Claude LV11 hdLvLampView: why a surface takes or not the lamp light. magenta = class 0 or > 4, blue = depth tag or
  // normal rejected, dark scene = no lamp light here, red = lamp light but PointGain ~0 (already saturated), green = added.
  // Claude LV19 hdLvLampView 6: LampSurfaces' diagnostic output as colour (red reach, green class skipped, blue facing).
- if(LvConstants[10].y>5.5&&!IsSky(raw)){result=saturate(Lamps.Load(int3((int2)local,0)).rgb);}
+ if(LvConstants[10].y>5.5&&!IsSky(raw)){{changed=true;result=saturate(Lamps.Load(int3((int2)local,0)).rgb);}}
  else
  // Claude LV17 hdLvLampView 5: the normal LampSurfaces uses for a covered pixel (G-buffer, turned to the camera), as colour.
- if(LvConstants[10].y>4.5&&!IsSky(raw)){if(covered&&dot(normal.xyz,normal.xyz)>1e-8){float3 n=normalize(normal.xyz);float3 at=ViewRayAtUnitDepth(float2(id.xy)+.5)*z;n=dot(n,at)>0?-n:n;result=n*.5+.5;}else result=float3(.5,.5,.5);}
+ if(LvConstants[10].y>4.5&&!IsSky(raw)){if(covered&&dot(normal.xyz,normal.xyz)>1e-8){float3 n=normalize(normal.xyz);float3 at=ViewRayAtUnitDepth(float2(id.xy)+.5)*z;n=dot(n,at)>0?-n:n;{changed=true;result=n*.5+.5;}}else {changed=true;result=float3(.5,.5,.5);}}
  // Claude LV17 hdLvLampView 4: the lamp light alone (LampSurfaces + blur output), grey scale, before the composite's gain.
- else if(LvConstants[10].y>3.5&&!IsSky(raw)){float3 irr=max(Lamps.Load(int3((int2)local,0)).rgb,0);float g=dot(irr,float3(.2126,.7152,.0722));result=(1-exp(-g*4)).xxx;}
+ else if(LvConstants[10].y>3.5&&!IsSky(raw)){float3 irr=max(Lamps.Load(int3((int2)local,0)).rgb,0);float g=dot(irr,float3(.2126,.7152,.0722));{changed=true;result=(1-exp(-g*4)).xxx;}}
  // Claude LV16 hdLvLampView 3: yellow = pixel judged thin by LampSurfaces (its .w facing code 1, kept by the blur).
- else if(LvConstants[10].y>2.5&&!IsSky(raw)){result=Lamps.Load(int3((int2)local,0)).w>.75?float3(1,.9,0):before*.3;}
+ else if(LvConstants[10].y>2.5&&!IsSky(raw)){{changed=true;result=Lamps.Load(int3((int2)local,0)).w>.75?float3(1,.9,0):before*.3;}}
  // Claude LV16 hdLvLampView 2: the base light term of the G-buffer (PointGain's base), as written by the draw.
- else if(LvConstants[10].y>1.5&&!IsSky(raw)){if(cls<1||cls>4)result=float3(1,0,1);else if(!covered)result=float3(0,.35,1);else result=Light.Load(int3(id.xy,0)).rgb;}
+ else if(LvConstants[10].y>1.5&&!IsSky(raw)){if(cls<1||cls>4){changed=true;result=float3(1,0,1);}else if(!covered){changed=true;result=float3(0,.35,1);}else {changed=true;result=Light.Load(int3(id.xy,0)).rgb;}}
  else if(LvConstants[10].y>0&&!IsSky(raw)){float3 irr=max(Lamps.Load(int3((int2)local,0)).rgb,0);
- if(cls<1||cls>4)result=float3(1,0,1);else if(!covered)result=float3(0,.35,1);else if(!any(irr>0))result=before*.3;
+ if(cls<1||cls>4){changed=true;result=float3(1,0,1);}else if(!covered){changed=true;result=float3(0,.35,1);}else if(!any(irr>0)){changed=true;result=before*.3;}
  else{float3 g=PointGain(Light.Load(int3(id.xy,0)).rgb,irr)*LvConstants[10].x;float m=max(g.r,max(g.g,g.b));
- result=m<.002?float3(1,0,0):float3(0,.25+.75*saturate(m*4),0);}}
+ {changed=true;result=m<.002?float3(1,0,0):float3(0,.25+.75*saturate(m*4),0);}}}
  else if(covered&&cls>=1&&cls<=4){float3 albedo=material.rgb;float3 lit=Light.Load(int3(id.xy,0)).rgb;
  float3 irradiance=max(Lamps.Load(int3((int2)local,0)).rgb,0);
  // Preserve the already rendered scene; add only the selected lamp delta to its real material.
- if(any(irradiance>0))result=Gamma(Linear(before)+Linear(albedo)*PointGain(lit,irradiance)*LvConstants[10].x);
+ if(any(irradiance>0)){changed=true;result=Gamma(Linear(before)+Linear(albedo)*PointGain(lit,irradiance)*LvConstants[10].x);}
  }}
  if(LvConstants[9].y>0||LvConstants[9].z>0){float3 halo;float4 fog=LowRes(local,z,halo);
  float opacity=LvConstants[9].y>0?saturate(fog.a):0;float3 radiance=LvConstants[9].y>0?max(fog.rgb,0):0;
  float3 hlight=LvConstants[9].z>0?max(halo,0):0;
- if(opacity>0||any(radiance>0)||any(hlight>0))result=Gamma(Linear(result)*(1-opacity)+radiance+hlight);}
- LvOutput[id.xy]=float4(ToRGB(result),original.a);
+ if(opacity>0||any(radiance>0)||any(hlight>0)){changed=true;result=Gamma(Linear(result)*(1-opacity)+radiance+hlight);}}
+ if(changed)LvOutput[id.xy]=float4(ToRGB(result),original.a);
 }
